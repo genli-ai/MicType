@@ -80,6 +80,16 @@ final class OverlaySnapshotTests: XCTestCase {
                 state.level = 0.6
                 Self.warmWaveform(state)
             }
+            // 操作模式（左 Option 按住）：外圈渐变描边 + 指针图标的提示行
+            shoot("overlay-operate-\(tag)", height: 240) { state in
+                state.phase = .operate
+                state.level = 0.6
+                state.charCount = 12
+                Self.warmWaveform(state)
+            }
+            shoot("overlay-operate-heard-\(tag)", height: 200) { state in
+                state.phase = .heard(tr("打开下载文件夹，按日期排序", "open Downloads and sort by date"))
+            }
             shoot("overlay-error-\(tag)", height: 200) { state in
                 let message = RecognitionEngineReadiness.cloudKeyMissing(.openai).message
                 state.buttonLabel = RecognitionEngineReadiness.cloudKeyMissing(.openai).overlayAction.label

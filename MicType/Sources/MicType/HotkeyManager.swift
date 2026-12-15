@@ -28,6 +28,13 @@ final class HotkeyManager {
     /// 没在录音、也没在处理时按下的 Esc（5.2.0：悬浮窗上的错误不再自动消失，Esc 关掉它）。
     /// 只是"看一眼"：这下 Esc 照常送给前台应用，不吞
     var onIdleEscape: (() -> Void)?
+    /// 左 Option 单独按住满 0.6 s：进入操作模式（开录 + 现身）
+    var onOperateStart: (() -> Void)?
+    /// 操作模式下松开左 Option：这句话说完了
+    var onOperateEnd: (() -> Void)?
+    /// 用户自己的一次键盘 / 鼠标输入（MicType 自己合成的事件已滤掉）。操作模式执行期间
+    /// 控制器拿它「停在下一步之前」；其余时候控制器直接忽略
+    var onUserInput: (() -> Void)?
     /// 由控制器提供：当前是否正在录音
     var isRecording: (() -> Bool) = { false }
     /// 由控制器提供：当前是否在处理中（识别/润色/指令在飞）
@@ -41,6 +48,11 @@ final class HotkeyManager {
     private var pressStartedRecording = false
     /// 本次按下是否已经升级成指令模式（松开 = 结束指令）
     private var skillActive = false
+
+    // 左 Option 操作模式：与上面右 Option 那几个字段完全分开，互不读写
+    private var operateGesture = OperateGesture()
+    private var operateHoldWork: DispatchWorkItem?
+    private static let leftOption = HotkeyChoice.leftOption
 
     // 录音期间的 Esc 拦截（CGEventTap，普通按键的全局监听在新版 macOS 上不可靠）
     private var escTap: CFMachPort?
@@ -62,19 +74,25 @@ final class HotkeyManager {
         }
         let m3 = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             self?.handleKeyDown(event)
+            self?.reportUserInput(event)
         }
         let m4 = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             self?.handleKeyDown(event)
+            self?.reportUserInput(event)
             return event
         }
         // 鼠标 / 滚轮 / 亮度音量键也要能作废按下会话：⌥-拖拽复制、⌘-点击开新标签页、
         // ⌥-横向滚动这些手势一个 keyDown 都不产生，只看键盘的话按下时开的那段录音
         // 没人认领，会一直录到硬上限（10 分钟）再被识别、润色、粘贴出去。
-        let m5 = NSEvent.addGlobalMonitorForEvents(matching: Self.abortingEvents) { [weak self] _ in
+        let m5 = NSEvent.addGlobalMonitorForEvents(matching: Self.abortingEvents) { [weak self] event in
+            self?.feedOperate(.otherInput)
             self?.abortCandidate()
+            self?.reportUserInput(event)
         }
         let m6 = NSEvent.addLocalMonitorForEvents(matching: Self.abortingEvents) { [weak self] event in
+            self?.feedOperate(.otherInput)
             self?.abortCandidate()
+            self?.reportUserInput(event)
             return event
         }
         monitors = [m1, m2, m3, m4, m5, m6].compactMap { $0 }
@@ -84,6 +102,30 @@ final class HotkeyManager {
     /// 亮度/音量/播放键
     private static let abortingEvents: NSEvent.EventTypeMask =
         [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .systemDefined]
+
+    /// 只把「真人」的键盘 / 鼠标按下 / 滚轮报上去：操作模式自己发的快捷键、模拟点击、
+    /// 粘贴用的 ⌘V 都是 CGEvent，带着创建者的进程号——是 MicType 自己的就不算用户输入，
+    /// 否则执行一步就会把下一步打断。亮度 / 音量这类 systemDefined 不算（系统动作自己
+    /// 控制播放时也可能产生它们，而且它们不意味着用户要接手）
+    private func reportUserInput(_ event: NSEvent) {
+        guard let onUserInput = onUserInput,
+              Self.isUserInput(type: event.type,
+                               sourcePID: event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID),
+                               ownPID: Int64(ProcessInfo.processInfo.processIdentifier)) else { return }
+        onUserInput()
+    }
+
+    /// 纯判据（单测钉住）：这条事件算不算用户本人的输入
+    static func isUserInput(type: NSEvent.EventType, sourcePID: Int64?, ownPID: Int64) -> Bool {
+        switch type {
+        case .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+            break
+        default:
+            return false
+        }
+        if let pid = sourcePID, pid == ownPID { return false }
+        return true
+    }
 
     func stop() {
         for m in monitors {
@@ -125,7 +167,11 @@ final class HotkeyManager {
                     // 的话，处理中按 Esc 既不取消、又因为 headInsert tap 返回 nil 把事件删掉，
                     // 前台应用也收不到——「处理中可取消」整个功能形同虚设。
                     if manager.isRecording() || manager.isBusy() {
-                        DispatchQueue.main.async { manager.onCancel?() }
+                        DispatchQueue.main.async {
+                            // 操作模式里按 Esc：手势一并收掉，之后松开左 Option 不再算"说完了"
+                            manager.feedOperate(.reset)
+                            manager.onCancel?()
+                        }
                         return nil  // 真的由我们接管了这次 Esc，才吃掉它
                     }
                     // 这一轮没什么可取消（phase 回 idle 与 stopEscTap 之间有个短窗口）→ 原样放行
@@ -183,8 +229,70 @@ final class HotkeyManager {
         onPressAbort?()
     }
 
+    // MARK: - 左 Option 操作模式
+
+    /// 把一次输入喂给操作手势，并执行它要的动作（开 / 停 0.6 s 定时器、升级、结束）。
+    /// 0.6 s 之前的作废一律不记日志：左 Option 当修饰键用是每天成百上千次的路径
+    private func feedOperate(_ input: OperateGesture.Input) {
+        switch operateGesture.handle(input) {
+        case .none:
+            break
+        case .startHoldTimer:
+            operateHoldWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.feedOperate(.holdTimerFired(appIdle: !self.isRecording() && !self.isBusy()))
+            }
+            operateHoldWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + OperateGesture.holdSeconds, execute: work)
+        case .cancelHoldTimer:
+            operateHoldWork?.cancel()
+            operateHoldWork = nil
+        case .promote:
+            operateHoldWork = nil
+            Log.info("Hotkey left-option hold-promote (operate mode)")
+            onOperateStart?()
+        case .end:
+            Log.info("Hotkey left-option release (operate end)")
+            DispatchQueue.main.async { [weak self] in self?.onOperateEnd?() }
+        }
+    }
+
+    /// 左 Option 自己的按下 / 松开沿。判法与右 Option 那段一样先看设备相关位（左右分开），
+    /// 设备位不报时才退回合并的 .option 位
+    private func handleLeftOptionFlags(_ event: NSEvent) {
+        let raw = event.modifierFlags.rawValue
+        let key = Self.leftOption
+        let isDown: Bool
+        if raw & key.deviceMaskPair != 0 {
+            isDown = raw & key.deviceMask != 0
+        } else {
+            isDown = event.modifierFlags.contains(.option)
+        }
+        guard isDown else {
+            feedOperate(.leftOptionUp)
+            return
+        }
+        // 别的修饰键：⌘⌃⇧Fn 任一按着，或右 Option（设备位 0x40）按着
+        let others = !event.modifierFlags.intersection(relevantFlags).subtracting(.option).isEmpty
+            || raw & HotkeyChoice.rightOption.deviceMask != 0
+        feedOperate(.leftOptionDown(otherModifiersHeld: others,
+                                    appIdle: !isRecording() && !isBusy()))
+    }
+
     private func handleFlagsChanged(_ event: NSEvent) {
         let choice = Settings.shared.hotkey
+
+        // 操作模式只在热键不是左 Option 时存在（热键现在固定右 Option，这一条只是防御）。
+        // 先喂操作手势，再走下面右 Option 那套——左 Option 的事件照旧会作废右 Option 的候选
+        if choice != Self.leftOption {
+            if event.keyCode == Self.leftOption.keyCode {
+                handleLeftOptionFlags(event)
+            } else {
+                // 别的修饰键（含右 Option）有任何变化：左 Option 候选作废
+                feedOperate(.otherInput)
+            }
+        }
 
         guard event.keyCode == choice.keyCode else {
             // 按了别的修饰键，取消"轻点"判定（按下即录的那段也跟着作废）
@@ -277,6 +385,7 @@ final class HotkeyManager {
         // Esc 取消（录音中或处理中）：先于作废处理——这一轮由控制器正经取消（有提示音和提示），
         // 不该被静默作废的路径抢走
         if event.keyCode == 53, isRecording() || isBusy() {
+            feedOperate(.reset)
             tapCandidate = false
             holdWorkItem?.cancel()
             pressStartedRecording = false
@@ -286,7 +395,8 @@ final class HotkeyManager {
         if event.keyCode == 53 {
             DispatchQueue.main.async { [weak self] in self?.onIdleEscape?() }
         }
-        // 修饰键按住期间敲了别的键（快捷键等）→ 不算轻点，也不进指令模式
+        // 修饰键按住期间敲了别的键（快捷键等）→ 不算轻点，也不进指令 / 操作模式
+        feedOperate(.otherInput)
         abortCandidate()
     }
 }

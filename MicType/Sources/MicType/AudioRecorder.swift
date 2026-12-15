@@ -34,6 +34,16 @@ private final class RecordingBuffer {
         return Array(samples[lower..<upper])
     }
 
+    /// 「麦克风真的来声音了」只报一次（音频线程调）。返回 true = 这一次是第一次
+    private var live = false
+    func markLive() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if live { return false }
+        live = true
+        return true
+    }
+
     func drain() -> [Float] {
         lock.lock()
         defer { lock.unlock() }
@@ -65,6 +75,12 @@ final class AudioRecorder {
     /// 录音期间音频链路不可恢复地断了（换设备后重装 tap 失败）。主线程回调。
     /// 上层应当拿已经录到的采样收尾，而不是干等一个再也不会来数据的录音。
     var onError: ((MTError) -> Void)?
+    /// 第一块**不是全零**的输入到了（主线程回调，每次录音至多一次）。只有操作模式设它：
+    /// 蓝牙耳机切到通话模式时，引擎起来之后头一段送的是纯数字静音，这时候请用户开口等于吞字。
+    /// nil 时音频线程里连这一步判断都不做。装 tap 那一刻取快照
+    var onLive: (() -> Void)?
+    /// 低于它算「全零」（真麦克风的底噪也在 1e-4 量级以上；通话模式切换期间是精确的 0）
+    static let liveThreshold: Float = 0.00003
 
     private(set) var isRecording = false
 
@@ -130,11 +146,15 @@ final class AudioRecorder {
         }
         let levelCallback = onLevel
         let peakCallback = onPeak
+        let liveCallback = onLive
 
         input.installTap(onBus: 0, bufferSize: 4096, format: inFormat) { pcm, _ in
             AudioRecorder.process(buffer: pcm, into: sink, converter: converter,
                                   outFormat: outFormat, onLevel: levelCallback,
                                   onPeak: peakCallback)
+            if let liveCallback, AudioRecorder.hasSignal(pcm), sink.markLive() {
+                DispatchQueue.main.async { liveCallback() }
+            }
         }
         tapInstalled = true
         installedFormat = inFormat
@@ -223,6 +243,15 @@ final class AudioRecorder {
             NotificationCenter.default.removeObserver(observer)
             configObserver = nil
         }
+    }
+
+    /// 这一块里有没有不是（近乎）零的采样。读不到浮点数据就当有（宁可早一点请用户说话，也不卡住）
+    static func hasSignal(_ pcm: AVAudioPCMBuffer) -> Bool {
+        guard let data = pcm.floatChannelData else { return true }
+        let n = Int(pcm.frameLength)
+        let channel = data[0]
+        for i in 0..<n where abs(channel[i]) > liveThreshold { return true }
+        return false
     }
 
     /// 音频线程入口：静态方法，不捕获 self，所有依赖由调用点以局部常量传入

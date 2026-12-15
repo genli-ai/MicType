@@ -14,6 +14,11 @@ final class OverlayState: ObservableObject {
         case listening
         /// 录音中，按住满 0.6 s 升级成了指令模式
         case command
+        /// 录音中，左 Option 按住满 0.6 s 进的操作模式（说一件要在桌面上做的事）
+        case operate
+        /// 操作模式识别完：把听到的那句指令摆出来约 3 s（本步还不执行）。
+        /// 带着用户说的话，所以**不进日志**（与 warning / error 不同）
+        case heard(String)
         /// 松手 → 交付之前（识别 / 润色 / 指令在飞）
         case thinking
         /// 交付完成的那一下确认
@@ -55,6 +60,8 @@ final class OverlayState: ObservableObject {
     /// 分段识别到一半按 Esc 是"收尾并输入"还是"丢弃"（判据在 DictationController.escFinishesEarly）。
     /// 5.4.1 起 esc 键帽的读屏旁白按它换句话，所以是 published
     @Published var cancelFinishes = false
+    /// 操作模式：麦克风是不是已经在收声。false = 「准备中」的中性样子（还没请用户开口）
+    @Published var micLive = true
 
     /// 按钮 / 「落」那颗胶囊在面板坐标系（SwiftUI，原点左上）里的位置，由视图量出来回填。
     /// 故意**不是** @Published：只给 AppKit 的命中判定读，设成 published 会让布局回填再触发重绘，绕成死循环。
@@ -134,6 +141,15 @@ enum OverlayCopy {
 
     /// 指令模式那一行
     static var commandHint: String { tr("说出你要改的", "Say what to change") }
+
+    /// 操作模式那一行
+    static var operateHint: String { tr("说出要做的事", "Say what to do") }
+    static var operatePreparing: String { tr("稍等…", "One moment…") }
+
+    /// 操作模式识别完摆出来的那一行
+    static func heard(_ instruction: String) -> String {
+        tr("听到：\(instruction)", "Heard: \(instruction)")
+    }
 
     /// 实时字数
     static func charCount(_ n: Int) -> String { tr("\(n) 字", "\(n) chars") }
@@ -278,6 +294,55 @@ struct OverlayView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 12)
             }
+        case .operate:
+            // 与指令形态同一副骨架（听的那一行 + 提示行），一眼区分靠两处：
+            // 外圈一道品牌渐变描边（正在发生的东西才用强调色），提示行前一枚指针图标
+            MTCapsule(height: OverlayMetrics.commandHeight, radius: 22) {
+                VStack(spacing: 0) {
+                    ListeningRow(state: state)
+                        .frame(height: 40)
+                    Rectangle()
+                        .fill(Color.white.opacity(0.06))
+                        .frame(height: 1)
+                    // 麦克风还没真正收声时是中性的「稍等…」：图标与描边不亮，不请用户开口
+                    HStack(spacing: 6) {
+                        Image(systemName: "cursorarrow.rays")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(state.micLive ? Theme.accentText : Theme.muted)
+                        Text(state.micLive ? OverlayCopy.operateHint : OverlayCopy.operatePreparing)
+                            .font(.system(size: 12))
+                            .foregroundColor(Theme.muted)
+                    }
+                    .padding(.top, 8)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 22)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .circular)
+                    .stroke(Theme.accentGradient, lineWidth: 1.2)
+                    .shadow(color: Theme.accentText.opacity(0.35), radius: 6)
+                    .opacity(state.micLive ? 1 : 0.25)
+            )
+        case .heard(let instruction):
+            // 同一枚指针图标接着说"这是操作模式的结果"；单行截断，长指令不撑爆胶囊
+            MTCapsule(radius: 28) {
+                HStack(spacing: 10) {
+                    Image(systemName: "cursorarrow.rays")
+                        .foregroundColor(Theme.accentText)
+                    Text(OverlayCopy.heard(instruction))
+                        .font(.system(size: 14))
+                        .foregroundColor(Theme.text)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 11)
+            }
+            .frame(maxWidth: OverlayMetrics.capsuleMaxWidth)
         case .thinking:
             MTCapsule {
                 HStack(spacing: 14) {
@@ -620,6 +685,8 @@ final class OverlayController {
     private static let cursorCapsuleReserve: CGFloat = 108
     /// 带一行回执的「落」停留多久（设计稿 1.2 s：要读一行字）
     static let doneDuration: Double = 1.2
+    /// 操作模式「听到：…」停 3 s：要读的是一整句指令，比回执长
+    static let heardDuration: Double = 3.0
     /// 只有一枚勾的「落」停 0.8 s（用户 2026-09-29 定，5.4.1）：没有字要读。
     /// 指针正停在胶囊上时顺延（见 scheduleDoneHide），想点它换回原文不会扑空
     static let checkDoneDuration: Double = 0.8
@@ -743,8 +810,9 @@ final class OverlayController {
     // MARK: 听
 
     /// 开录：听（或指令）形态。计数、计时、附注一律清零——上一轮的数不能带进这一轮
-    func showRecording(command: Bool = false) {
+    func showRecording(command: Bool = false, operate: Bool = false, micLive: Bool = true) {
         hideGeneration += 1
+        state.micLive = micLive
         thinking = false
         clearAction()
         state.resetLevels()
@@ -753,8 +821,18 @@ final class OverlayController {
         state.clockWarning = false
         state.caption = nil
         state.cancelFinishes = false
-        state.phase = command ? .command : .listening
-        present(context: command ? "command" : "recording")
+        state.phase = operate ? .operate : (command ? .command : .listening)
+        present(context: operate ? "operate" : (command ? "command" : "recording"))
+    }
+
+    /// 操作模式：麦克风开始收声了 → 从「稍等…」换成「说出要做的事」
+    func markMicLive() {
+        state.micLive = true
+    }
+
+    /// 录音中的三种形态（听 / 指令 / 操作）：计时与字数只在这几种下更新
+    private var isRecordingPhase: Bool {
+        state.phase == .listening || state.phase == .command || state.phase == .operate
     }
 
     /// 按住满 0.6 s：就地升级成指令形态。录音不断、波形不重置、面板不闪
@@ -765,7 +843,7 @@ final class OverlayController {
 
     /// 2 分钟起的「已录 / 上限」计时（最后 30 s 带预警）。只在听 / 指令形态下生效
     func updateClock(_ clock: String?, warning: Bool) {
-        guard state.phase == .listening || state.phase == .command else { return }
+        guard isRecordingPhase else { return }
         if state.clock != clock { state.clock = clock }
         if state.clockWarning != warning { state.clockWarning = warning }
     }
@@ -773,7 +851,7 @@ final class OverlayController {
     /// 实时识别的中间结果：5.2.0 起**只拿来数字数**，灰字草稿整段删了（UX 方案 §3 C：
     /// 字数证明它在听，又不会让人以为"字停了 = 录完了"）
     func showDraft(_ text: String) {
-        guard state.phase == .listening || state.phase == .command else { return }
+        guard isRecordingPhase else { return }
         let count = OverlayCopy.countCharacters(text)
         guard state.charCount != count else { return }
         state.charCount = count
@@ -925,6 +1003,18 @@ final class OverlayController {
     }
 
     // MARK: 中性 / 告知
+
+    /// 操作模式识别完：摆出听到的那句指令。走 flash 而不是 flashWarning——后者会把文字写进日志，
+    /// 而这一句是用户说的话
+    func flashHeard(_ instruction: String, duration: Double = OverlayController.heardDuration) {
+        flash(.heard(instruction), duration: duration)
+    }
+
+    /// 黄调告知，但**不进日志**：操作模式的结果句可能带屏幕上的名字或用户说的话
+    /// （结果种类已由 DesktopAgent 记过）
+    func flashQuietWarning(_ label: String, duration: Double = OverlayController.warningDuration) {
+        flash(.warning(label), duration: duration)
+    }
 
     /// 用户主动动作的回执（「已取消」）
     func flashNotice(_ label: String, duration: Double = 1.0) {

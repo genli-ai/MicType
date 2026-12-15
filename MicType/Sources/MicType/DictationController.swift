@@ -50,7 +50,20 @@ final class DictationController {
     }
 
     private(set) var phase: Phase = .idle {
-        didSet { onPhaseChange?(phase) }
+        didSet {
+            // 操作模式的标记跟着这一轮走：回到空闲就清掉。收尾路径很多（静音门、太短、识别失败…），
+            // 逐条去清总会漏一条，漏了下一轮"换回原文"之类的处理中 Esc 就会被误记成操作取消
+            if phase == .idle {
+                // 操作模式开录时停掉的音乐：按这一轮做过什么决定接不接着放（没停过就什么都不做）
+                MusicPause.shared.release(executed: operateRun?.executedActions ?? [])
+                operateSession = false
+                handsFreeOperate = false
+                // 这一轮的桌面操作跟着一起收：已经结束的 run 上 cancel 是空操作
+                operateRun?.cancel()
+                operateRun = nil
+            }
+            onPhaseChange?(phase)
+        }
     }
 
     /// 状态变化回调（主线程），用于菜单栏图标
@@ -79,6 +92,17 @@ final class DictationController {
     /// 本次录音是否由热键按下触发（按下即录）。只有这种会话才可能升级成指令模式，
     /// 也只有它会在"被当成修饰键用"时被静默丢弃
     private var pressSession = false
+    /// 本次录音是否为"操作模式"（左 Option 按住满 0.6s 才开录）。识别结果不润色、不插入、
+    /// 不进剪贴板、不写听写历史，交给 DesktopAgent
+    private var operateSession = false
+    /// 操作模式里这一轮的桌面操作（读界面 → 规划 → 安全 → 执行）。开录时建，回到空闲时收
+    private var operateRun: DesktopAgent.Run?
+    /// 下一轮操作录音要读的那个 App（开录前由入口记下；nil = 开录时的前台，且不是 MicType 自己）
+    private var pendingOperateTarget: NSRunningApplication?
+    /// 免按键的操作录音（Siri / 快捷指令经 mictype://operate 进来）：没有「松开」，靠静音收尾
+    private var handsFreeOperate = false
+    /// 按住说完才松手的那两种会话（指令 / 操作）：半句话绝不能拿去用，也不吃静音自动停
+    private var instructionSession: Bool { skillSession || operateSession }
     /// 「按下即录」的这一段是否已经对用户现身（开始音 + 悬浮窗 + 灰字预览）。
     /// 按下沿只开静音缓冲，手势确认（松手 = 轻点 / 满 0.6s = 指令）之后才现身——
     /// 否则把热键当修饰键用（右⌥+字母、⌘C/⌘V…）每按一次都要"叮"一声、闪一次悬浮窗。
@@ -430,6 +454,102 @@ final class DictationController {
         if phase == .recording { finishRecording() }
     }
 
+    // MARK: - 操作模式（左 Option 按住）
+
+    /// 左 Option 单独按住满 0.6s：此刻才开录并现身（开始音 + 操作形态悬浮窗）。
+    /// 和右 Option 不同，没有"按下即录"那段静音缓冲——左 Option 当修饰键用得太多，
+    /// 宁可丢开口前那 0.6 秒，也不在每次 ⌥+字母 时偷偷开麦
+    func operateStart() {
+        // 热键那边已经核过空闲；到这里仍不空闲（竞态）就什么都不做，左 Option 不给忙碌反馈
+        guard phase == .idle else { return }
+        // 按下这一刻的前台 = 用户说话时看着的 App（不是 MicType 自己）
+        pendingOperateTarget = Self.externalFrontmost()
+        startRecording(operate: true)
+    }
+
+    /// 免按键进操作模式（Siri「小麦助手」→ 快捷指令 → mictype://operate）。
+    /// target = 被 URL 唤起之前用户在用的那个 App（由 AppDelegate 记着）。
+    /// 录音靠静音自动收尾（OperateHandsFreeStop），Esc 照常取消
+    func operateStartHandsFree(target: NSRunningApplication?) {
+        guard phase == .idle else {
+            Log.info("Operate hands-free ignored: busy")
+            gestureWhileBusy()
+            return
+        }
+        pendingOperateTarget = target
+        startRecording(operate: true, handsFree: true)
+    }
+
+    /// 操作模式下松开左 Option = 这句话说完了
+    func operateEnd() {
+        // Esc 取消 / 到时长上限 / 设备故障之后，这一轮早已不是操作录音了：松开不再有意义
+        guard phase == .recording, operateSession, !handsFreeOperate else { return }
+        finishRecording()
+    }
+
+    /// 执行期间用户自己按了键 / 点了鼠标（HotkeyManager 已经滤掉 MicType 自己合成的事件）：
+    /// 不再开始下一步。规划阶段不受影响（那时只有 Esc 能取消）
+    func userInputDuringOperate() {
+        guard operateSession, phase == .processing else { return }
+        operateRun?.interrupt()
+    }
+
+    /// 前台 App，但不是 MicType 自己
+    static func externalFrontmost() -> NSRunningApplication? {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+        return app
+    }
+
+    /// 操作模式识别完：交给 DesktopAgent（规划 → 安全 → 执行），结果摆到悬浮窗。
+    /// 不润色、不插入、不碰剪贴板。听写历史里只由 DesktopAgent 记一条排查用的操作记录（同一个开关）
+    private func runOperate(instruction: String, generation: Int) {
+        let seconds = pendingMetric?.audioSeconds ?? 0
+        // 这一轮不走 deliver，耗时草稿不提交（它记的是听写 / 指令的交付耗时）
+        pendingMetric = nil
+        Log.info("Operate end duration=\(String(format: "%.2f", seconds))s chars=\(instruction.count)")
+        guard let run = operateRun else {
+            // 开录时一定建过；走到这里说明状态乱了，如实说没做
+            Log.warn("Operate run missing at hand-off")
+            phase = .idle
+            overlay.flashWarning(UserMessage.commandFailed)
+            Sounds.playError()
+            return
+        }
+        // 多轮执行时「想」形态下那行小字说到第几步（第一轮规划不写，和平常一样安静）
+        run.onProgress = { [weak self] progress in
+            guard let self = self, self.isCurrent(generation) else { return }
+            self.overlay.updateThinking(caption: DesktopAgent.Copy.progress(progress))
+        }
+        // phase 留在 .processing 直到这一轮回来：期间 Esc 照常能取消，热键也照常判"忙"
+        run.handle(instruction: instruction) { [weak self] report in
+            guard let self = self, self.isCurrent(generation) else { return }
+            self.phase = .idle
+            self.showOperateResult(report)
+        }
+    }
+
+    /// 一轮的结果 → 悬浮窗。这些句子可能带屏幕上的名字或用户说的话，所以都走**不进日志**的形态
+    /// （结果种类和步数已经由 DesktopAgent 记过了）
+    private func showOperateResult(_ report: DesktopAgent.Report) {
+        switch report.outcome {
+        case .done(let message):
+            if report.spoken {
+                overlay.flashNotice(message, duration: OverlayController.heardDuration)
+            } else {
+                overlay.flashSuccess(message)
+                Sounds.playSuccess()
+            }
+        case .stoppedBeforeFinalStep(let reason):
+            overlay.flashQuietWarning(reason, duration: OverlayController.heardDuration)
+        case .refused(let reason):
+            overlay.flashQuietWarning(reason, duration: OverlayController.heardDuration)
+        case .failed(let reason):
+            overlay.flashQuietWarning(reason, duration: OverlayController.heardDuration)
+            Sounds.playError()
+        }
+    }
+
     /// 热键被当成普通修饰键用了（按住期间敲了别的键）：按下即录的那一段必须作废。
     /// 静默丢弃——用户本来就没打算录音，这时候再响一次取消音只是噪音。
     func abortPressSession() {
@@ -450,6 +570,9 @@ final class DictationController {
     }
 
     func cancel() {
+        if operateSession, phase != .idle {
+            Log.info("Operate cancelled by user phase=\(phase == .recording ? "recording" : "processing")")
+        }
         switch phase {
         case .idle:
             return
@@ -469,7 +592,7 @@ final class DictationController {
             // （尾巴通常只有一段，handle.completedSegments 还是 0，但前面几分钟的字已经在手上了）
             if let handle = inflightTranscription, !handle.isCancelled,
                Self.escFinishesEarly(completedSegments: handle.completedSegments,
-                                     isSkillSession: skillSession) {
+                                     isSkillSession: instructionSession) {
                 Log.info("Transcription stopped by user after \(handle.completedSegments) segment(s)")
                 handle.cancel()
                 // 这一下之后再按 Esc 就是彻底丢弃了：胶囊得跟着改回「取消」
@@ -509,14 +632,14 @@ final class DictationController {
             return false
         }
         return Self.escFinishesEarly(completedSegments: handle.completedSegments,
-                                     isSkillSession: skillSession)
+                                     isSkillSession: instructionSession)
     }
 
     /// 把上面那条判据推给悬浮窗（胶囊的字跟着它变）。在飞的那次识别没了 = 没什么可收尾的
     private func syncCancelAffordance() {
         let finishes = Self.escFinishesEarly(
             completedSegments: inflightTranscription?.completedSegments ?? 0,
-            isSkillSession: skillSession)
+            isSkillSession: instructionSession)
         overlay.setCancelFinishes(finishes && !(inflightTranscription?.isCancelled ?? true))
     }
 
@@ -607,6 +730,12 @@ final class DictationController {
         deliveredDraft = ""
         cloudRetried = false
         skillSession = false
+        operateSession = false
+        handsFreeOperate = false
+        // 规划中掐断请求、执行中不再开始下一步（Esc 取消走的就是这里）
+        MusicPause.shared.release(executed: operateRun?.executedActions ?? [])
+        operateRun?.cancel()
+        operateRun = nil
         pressSession = false
         pressRevealed = false
         pressBlockedReason = nil
@@ -788,7 +917,27 @@ final class DictationController {
         // 指令模式（按住说话）豁免静音自动停：那里"松开"才是用户明确的结束信号，
         // 中途停一两秒想措辞是常态。截断的话，半句指令照样会被送去执行，
         // 用户还按着键说的后半句全部丢失，松开时 skillHoldEnd 又因为 phase 已变而空转。
-        guard !skillSession else { return }
+        // 操作模式同理：也是按住说、松开才算完——除了免按键那一种（没有「松开」可等）
+        if handsFreeOperate {
+            let decision = OperateHandsFreeStop.decide(
+                elapsed: elapsed, speechDetected: speechDetected,
+                quietFor: lastLoudAt.map { now.timeIntervalSince($0) })
+            switch decision {
+            case .keepListening:
+                break
+            case .finish:
+                Log.info("Operate hands-free auto-finish at \(String(format: "%.1f", elapsed))s")
+                finishRecording()
+            case .cancelNoSpeech:
+                Log.info("Operate hands-free cancelled: no speech in \(Int(OperateHandsFreeStop.noSpeechTimeout))s")
+                _ = recorder.stop()
+                endSession()
+                overlay.flashNotice(DesktopPlanner.PlannerError.emptyUtterance.message, duration: 1.6)
+                Sounds.playCancel()
+            }
+            return
+        }
+        guard !instructionSession else { return }
         // 静音自动停：默认关闭（0）。开了也要先真的听到过人声才算数——
         // 否则"还没开口"会被当成"说完了"，一按就停。
         guard autoStopSilence > 0, speechDetected, let loud = lastLoudAt else { return }
@@ -927,7 +1076,8 @@ final class DictationController {
 
     /// 录音起点。fromPress = 由热键按下触发（按下即录，这一刻还没判定听写还是指令）；
     /// 菜单等其它入口触发的一律是纯听写，永远不读选区、不碰剪贴板。
-    private func startRecording(fromPress: Bool = false) {
+    /// operate = 左 Option 操作模式（手势已经确认，所以和菜单入口一样立刻现身）。
+    private func startRecording(fromPress: Bool = false, operate: Bool = false, handsFree: Bool = false) {
         // 检查这一档识别引擎（本地模型有没有下载 / 云端 Key 填了没有）
         let readiness = Self.engineReadiness()
         guard readiness.isReady else {
@@ -973,6 +1123,8 @@ final class DictationController {
             self.targetBundleID = frontmost?.bundleIdentifier ?? ""
             // 按下这一刻永远先当听写：满 0.6s 才由 holdPromote 就地升级成指令模式
             self.skillSession = false
+            self.operateSession = operate
+            self.handsFreeOperate = operate && handsFree
             self.targetSelection = nil
             self.targetSelectionEditable = false
             self.sessionNotes = []
@@ -1000,7 +1152,17 @@ final class DictationController {
             // 代价：启动失败时用户已经听到了开始音，紧接着一声错误音——比丢字可接受得多。
             // 「按下即录」是唯一的例外：按下这一刻还不知道用户是要说话还是只把热键当修饰键用，
             // 所以开始音推迟到 revealPressSession()（手势确认之后）。
-            if !fromPress { Sounds.playStart() }
+            // 操作模式例外：开始音和「说出要做的事」等麦克风真正收到声音再给（micBecameLive）——
+            // 蓝牙耳机切通话模式时引擎起来后头一段是纯静音，这时候请用户开口等于吞掉开头几个字
+            let waitForLiveMic = operate
+            // 用户说话期间先把正在放的音乐停一下（后台做，不推迟开录）
+            if operate { MusicPause.shared.pauseIfPlaying() }
+            let sessionGeneration = self.generation
+            self.micLiveShown = !waitForLiveMic
+            self.recorder.onLive = waitForLiveMic ? { [weak self] in
+                self?.micBecameLive(generation: sessionGeneration, via: "audio")
+            } : nil
+            if !fromPress && !waitForLiveMic { Sounds.playStart() }
             // 「测试麦克风」那条自检 5.0.0 随 MicCheck 一起删掉了（设置页上没有麦克风那一段了），
             // 所以这里不再需要为它让路。
             do {
@@ -1017,6 +1179,12 @@ final class DictationController {
                 return
             }
             self.phase = .recording
+            if operate {
+                // 读界面与用户说话并行：识别完的时候界面多半早就读好了，规划不用再等
+                let target = self.pendingOperateTarget ?? Self.externalFrontmost()
+                self.pendingOperateTarget = nil
+                self.operateRun = DesktopAgent.begin(target: target)
+            }
             self.recordingStartedAt = Date()
             self.softHintShown = false
             self.finishWarningShown = false
@@ -1029,15 +1197,41 @@ final class DictationController {
             // 「按下即录」的那一声推迟到 revealPressSession()，闸门也在那里开。
             self.levelGateUntil = nil
             self.cueEchoRange = nil
-            if !fromPress { self.armStartCueGate() }
+            if !fromPress && !waitForLiveMic { self.armStartCueGate() }
             self.autoStopSilence = Settings.shared.autoStopSilenceSeconds
-            Log.info("Recording start press=\(fromPress) target=\(self.targetBundleID)"
+            Log.info("Recording start press=\(fromPress)" + (operate ? " operate=true" : "")
+                     + (self.handsFreeOperate ? " handsFree=true" : "")
+                     + " target=\(self.targetBundleID)"
                      + " autoStopSilence=\(String(format: "%.0f", self.autoStopSilence))s")
             // 「按下即录」的这一段先不现身：悬浮窗、灰字预览、读选区全部等手势确认
             // （pressTapConfirm / holdPromote）。菜单等其它入口是用户的明确动作，立刻显示。
             guard !fromPress else { return }
-            self.overlay.showRecording()
+            self.overlay.showRecording(operate: operate, micLive: !waitForLiveMic)
+            if waitForLiveMic {
+                self.micLiveStartedAt = Date()
+                // 一直等不到非零采样（真坏了的麦克风 / 静音开关）：不能永远「稍等」，到点照样请他说
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.micLiveFallbackSeconds) { [weak self] in
+                    self?.micBecameLive(generation: sessionGeneration, via: "fallback")
+                }
+            }
         }
+    }
+
+    /// 等麦克风真正收声最多多久（之后照常提示开口）
+    static let micLiveFallbackSeconds: TimeInterval = 1.5
+    /// 这一轮的「请开口」（开始音 + 提示）已经给过了
+    private var micLiveShown = true
+    private var micLiveStartedAt: Date?
+
+    /// 操作模式：麦克风收到第一块非零声音（或等满上限）→ 开始音 + 「说出要做的事」
+    private func micBecameLive(generation sessionGeneration: Int, via: String) {
+        guard isCurrent(sessionGeneration), phase == .recording, operateSession, !micLiveShown else { return }
+        micLiveShown = true
+        let waited = micLiveStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
+        Log.info("Operate mic live via=\(via) waitedMs=\(waited)")
+        Sounds.playStart()
+        armStartCueGate()
+        overlay.markMicLive()
     }
 
     private func finishRecording() {
@@ -1158,7 +1352,7 @@ final class DictationController {
                 // 手上有段落可交付了：Esc 这会儿是"收尾并输入"，胶囊必须当场改口
                 self.overlay.setCancelFinishes(
                     Self.escFinishesEarly(completedSegments: done,
-                                          isSkillSession: self.skillSession))
+                                          isSkillSession: self.instructionSession))
                 guard total > 1 else { return }
                 self.overlay.updateThinking(caption: Self.segmentLabel(done: done, total: total))
             }) { [weak self] outcome in
@@ -1248,6 +1442,12 @@ final class DictationController {
                     Sounds.playError()
                     return
                 }
+                // 操作模式：说的话交给 DesktopAgent，不润色、不插入、不进历史
+                if self.operateSession {
+                    // operateSession 留到桩回来（phase 回 idle 时自动清）：期间 Esc 记得这是操作模式
+                    self.runOperate(instruction: rawText, generation: generation)
+                    return
+                }
                 // 指令模式：这次说的话就是命令。普通输入永远不做指令解析。
                 if self.skillSession {
                     self.skillSession = false
@@ -1296,7 +1496,8 @@ final class DictationController {
     /// 前面那些段是用户实打实说过的话，照常交付，只在提示里说清尾巴没转。
     /// 两个例外：一个字都没有（和从前一样按失败处理）；指令模式（半条指令绝不能拿去执行）。
     private func resolve(_ outcome: TranscriptionOutcome) -> Result<String, MTError> {
-        if skillSession, !outcome.isComplete {
+        // 操作模式与指令同理：半句"要做的事"绝不能交出去
+        if instructionSession, !outcome.isComplete {
             return .failure(outcome.failure
                             ?? MTError(UserMessage.commandCutShort))
         }

@@ -35,6 +35,23 @@
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>MicType 需要使用麦克风把你的语音转换成文字。语音识别完全在本机进行，录音不会上传。</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>MicType controls Music, Notes and other apps only when you ask it to by voice. MicType 只在你用语音要求时控制「音乐」「备忘录」等应用。</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>MicType adds a reminder only when you ask it to by voice. MicType 只在你用语音要求时新建提醒事项。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>MicType adds a calendar event only when you ask it to by voice. MicType 只在你用语音要求时新建日程。</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.ligen.mictype.operate</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>mictype</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

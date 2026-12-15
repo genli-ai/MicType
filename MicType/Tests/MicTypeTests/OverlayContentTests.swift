@@ -47,6 +47,29 @@ final class OverlayContentTests: XCTestCase {
         XCTAssertEqual(OverlayCopy.escHint(finishes: true), "按 Esc 收尾并输入")
     }
 
+    // MARK: - 操作模式
+
+    /// 操作形态的提示行与「听到：…」双语，英文侧不漏中文
+    func testOperateCopy() {
+        L10n.shared.language = .zh
+        XCTAssertEqual(OverlayCopy.operateHint, "说出要做的事")
+        XCTAssertEqual(OverlayCopy.heard("打开下载"), "听到：打开下载")
+        L10n.shared.language = .en
+        XCTAssertEqual(OverlayCopy.operateHint, "Say what to do")
+        XCTAssertEqual(OverlayCopy.heard("open Downloads"), "Heard: open Downloads")
+    }
+
+    /// 三种录音形态互不相同；「听到」停得比回执久（要读一整句）
+    func testOperatePhasesAreDistinct() {
+        XCTAssertNotEqual(OverlayState.Phase.operate, .command)
+        XCTAssertNotEqual(OverlayState.Phase.operate, .listening)
+        XCTAssertGreaterThan(OverlayController.heardDuration, OverlayController.doneDuration)
+        let state = OverlayState()
+        state.phase = .heard("x")
+        XCTAssertFalse(state.isDoneTappable)
+        XCTAssertFalse(state.isActionable)
+    }
+
     // MARK: - 错误按钮
 
     /// 5.3.0 起按钮由**产生错误的地方**点名（不再按文案关键词猜）：

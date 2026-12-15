@@ -41,6 +41,18 @@ final class HistoryStore {
         // 已有的文件不动——替用户删掉他没要求删的东西，比不记录更糟。
         guard Settings.shared.keepHistory else { return }
         guard let entry = Self.entry(raw: raw, final: final, date: date) else { return }
+        append(entry, date: date)
+    }
+
+    /// 记一次操作模式（说了什么、每轮计划、每步结果、悬浮窗那句话）。与听写**同一个开关、同一个文件**：
+    /// 用户说「它做错了」时，翻这里就能看到当时听成了什么、模型打算怎么做。主日志里永远没有这些。
+    func recordOperate(_ trace: OperateTrace, date: Date = Date()) {
+        guard Settings.shared.keepHistory else { return }
+        guard let entry = Self.operateEntry(trace, date: date) else { return }
+        append(entry, date: date)
+    }
+
+    private func append(_ entry: String, date: Date) {
         let url = directory.appendingPathComponent(Self.fileName(for: date))
         let dir = directory
         ioQueue.async {
@@ -98,6 +110,27 @@ final class HistoryStore {
         if !finalText.isEmpty, finalText != rawText {
             lines.append(indent + "final: " + inline(finalText, indent: indent + "       "))
         }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// 操作模式那一条：
+    /// ```
+    /// [14:03:22] operate: 打开 GitHub 搜索 mictype
+    ///            round 1: openURL "https://github.com" | done=false safety=allowAll
+    ///              1. openURL -> done: 已打开网页
+    ///            result: done: 已打开网页
+    /// ```
+    static func operateEntry(_ trace: OperateTrace, date: Date) -> String? {
+        let said = trace.utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !said.isEmpty else { return nil }
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        let stamp = "[\(f.string(from: date))] "
+        let indent = String(repeating: " ", count: stamp.count)
+        var lines = [stamp + "operate: " + inline(said, indent: indent + "         ")]
+        lines += trace.lines.map { indent + $0 }
+        lines.append(indent + "result: " + inline(trace.result, indent: indent + "        "))
         return lines.joined(separator: "\n") + "\n"
     }
 

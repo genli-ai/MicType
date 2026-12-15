@@ -14,6 +14,25 @@ final class HistoryStoreTests: XCTestCase {
         return f.date(from: iso)!
     }
 
+    // MARK: - 操作模式那一条
+
+    func testOperateEntryFormat() {
+        let trace = OperateTrace(utterance: "打开 GitHub\n搜索 mictype", lines: [
+            "round 1: openURL \"https://github.com\" | done=false safety=allowAll",
+            "  1. openURL -> done: 已打开网页",
+        ], result: "stopped: 停在「发送」前，请你自己按")
+        XCTAssertEqual(HistoryStore.operateEntry(trace, date: date("2026-12-15 14:03:22")), """
+        [14:03:22] operate: 打开 GitHub
+                            搜索 mictype
+                   round 1: openURL "https://github.com" | done=false safety=allowAll
+                     1. openURL -> done: 已打开网页
+                   result: stopped: 停在「发送」前，请你自己按
+
+        """)
+        XCTAssertNil(HistoryStore.operateEntry(OperateTrace(utterance: " ", lines: [], result: "cancelled"),
+                                               date: date("2026-12-15 14:03:22")))
+    }
+
     // MARK: - 文件名
 
     func testFileNameIsOnePerDayAndMatchesTheLogNamingStyle() {

@@ -19,6 +19,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var currentPhase: DictationController.Phase = .idle
     private var keysObserver: NSObjectProtocol?
     private var providerObserver: NSObjectProtocol?
+    private var activationObserver: NSObjectProtocol?
+    /// 最近一个成为前台的「别的 App」。mictype://operate 进来时 MicType 自己多半已被拉到前台，
+    /// 操作的对象应该是用户被唤起之前在用的那一个
+    /// 2026-12-15 真机：原先是 weak——通知里的 NSRunningApplication 没有别人持有，转手就释放，
+    /// URL 进来时永远是 nil（日志 target=-），操作对象变成 MicType 自己、前台也没还回去
+    private let lastExternal = ExternalAppMemory()
+    private var lastExternalApp: NSRunningApplication? { lastExternal.app }
 
     /// 给其它窗口借用的悬浮提示层。历史窗口把文字留在剪贴板时要提示「按 ⌘V」，
     /// 但那一刻它已经让出前台、窗口也收起来了：窗口内的状态条既看不见，
@@ -129,6 +136,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkeys.onPressAbort = { [weak self] in self?.dictation.abortPressSession() }
         hotkeys.onSkillEnd = { [weak self] in self?.dictation.skillHoldEnd() }
         hotkeys.onCancel = { [weak self] in self?.dictation.cancel() }
+        // 左 Option 按住 = 操作模式（录音 → 识别 → 规划 → 安全校验 → 执行，见 DesktopAgent）
+        hotkeys.onOperateStart = { [weak self] in self?.dictation.operateStart() }
+        hotkeys.onOperateEnd = { [weak self] in self?.dictation.operateEnd() }
+        // 操作模式执行期间用户自己按键 / 点鼠标：停在下一步之前（自己合成的事件已在 HotkeyManager 滤掉）
+        hotkeys.onUserInput = { [weak self] in self?.dictation.userInputDuringOperate() }
         hotkeys.isRecording = { [weak self] in self?.dictation.isRecording ?? false }
         hotkeys.isBusy = { [weak self] in self?.dictation.isProcessing ?? false }
         hotkeys.onBusyGesture = { [weak self] in self?.dictation.gestureWhileBusy() }
@@ -136,11 +148,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkeys.onIdleEscape = { [weak self] in self?.dictation.overlay.dismissError() }
         hotkeys.start()
 
+        // 操作模式：App 一到前台就预热它的辅助功能树（Chromium / Electron 默认不开），
+        // 顺手记下最近的「别的 App」给 mictype://operate 用
+        lastExternal.note(DictationController.externalFrontmost())
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            UIAccessPrewarmer.shared.appDidActivate(app)
+            self?.lastExternal.note(app)
+        }
+
         // 5.0.0 的一次性清理：本机模型目录整棵删掉。
         // 释放了多少 5.0.1 起**只进日志**——用户要知道的是"它在跑、按哪颗键"，不是磁盘数字
         LocalModelCleanup.runIfNeeded()
         let onboardingShowing = routeFirstLaunch()
         announceLaunch(onboardingShowing: onboardingShowing)
+    }
+
+    /// mictype://operate（Siri「小麦助手」→ 快捷指令「打开 URL」）：免按键开一轮操作录音，
+    /// 说完停顿自动收尾。别的 host / scheme 一律不理
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard Self.isOperateURL(url) else {
+                Log.info("URL ignored scheme=\(url.scheme ?? "-")")
+                continue
+            }
+            let target = DictationController.externalFrontmost() ?? lastExternalApp
+            Log.info("URL operate request target=\(target?.bundleIdentifier ?? "-")")
+            // 被 URL 拉到前台的是 MicType 自己：把前台还给用户原来那个 App，界面动作才对得上
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier
+                == ProcessInfo.processInfo.processIdentifier {
+                target?.activate()
+            }
+            dictation.operateStartHandsFree(target: target)
+            return
+        }
+    }
+
+    /// 纯判据：mictype://operate（大小写不敏感，允许结尾斜杠）
+    static func isOperateURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "mictype" else { return false }
+        let host = (url.host ?? "").lowercased()
+        let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return host == "operate" && path.isEmpty
     }
 
     /// 每次启动都要交代的两件事：**上次升级成没成**，以及**它现在在哪、下一步按什么**。
