@@ -21,6 +21,8 @@ final class HotkeyManager {
     /// 候选作废：把按下即录的那一段丢掉（用户只是拿热键当修饰键）
     var onPressAbort: (() -> Void)?
     var onSkillEnd: (() -> Void)?
+    /// 录音中按下、现在松开 = 停止并输出
+    var onReleaseStop: (() -> Void)?
     var onCancel: (() -> Void)?
     /// 处理中收到的手势（轻点由 onTapToggle 走控制器，按住走这里）：不能开新一轮，
     /// 但绝不静默吞掉——由控制器给用户看得见的反馈
@@ -41,6 +43,8 @@ final class HotkeyManager {
     private var pressStartedRecording = false
     /// 本次按下是否已经升级成指令模式（松开 = 结束指令）
     private var skillActive = false
+    /// 按下那一刻已经在录音（这一下的意思是"停"）
+    private var pressedWhileRecording = false
 
     // 录音期间的 Esc 拦截（CGEventTap，普通按键的全局监听在新版 macOS 上不可靠）
     private var escTap: CFMachPort?
@@ -214,6 +218,7 @@ final class HotkeyManager {
                 pressedAt = Date()
                 skillActive = false
                 pressStartedRecording = false
+                pressedWhileRecording = isRecording()
                 holdWorkItem?.cancel()
                 // 按下即录：空闲时立刻开始采音，但只开静音缓冲——现身（开始音/悬浮窗/预览）
                 // 等手势确认。3.3 之前要按满 0.6s 才 start，指令模式恒定丢掉开口的前 0.6 秒。
@@ -233,6 +238,9 @@ final class HotkeyManager {
                     } else if self.isRecording() {
                         // 按下时已经在录音、现在还在录：什么都不做，
                         // 松开时统一走 release-stop（3.2.11）
+                    } else if self.pressedWhileRecording, !self.isBusy() {
+                        // 按着的这会儿录音自己结束了（麦克风启动失败 / 静音自动停）：结果已经摆在
+                        // 悬浮窗上，别再拿"再按一次"盖掉它
                     } else {
                         // 按下时在忙（或在录音），所以这一段没开录。到点时那一轮可能刚好结束
                         // ——这 600ms 的竞态窗口里若什么都不做，用户按住说完一整句会零反馈
@@ -248,29 +256,54 @@ final class HotkeyManager {
             }
         } else {
             holdWorkItem?.cancel()
-            if skillActive {
-                skillActive = false
-                pressStartedRecording = false
+            let action = Self.releaseAction(
+                skillActive: skillActive, pressStartedRecording: pressStartedRecording,
+                tapCandidate: tapCandidate, pressedWhileRecording: pressedWhileRecording,
+                isRecording: isRecording(),
+                held: pressedAt.map { Date().timeIntervalSince($0) })
+            skillActive = false
+            pressStartedRecording = false
+            switch action {
+            case .skillEnd:
                 Log.info("Hotkey skill-end")
                 DispatchQueue.main.async { [weak self] in self?.onSkillEnd?() }
-            } else if pressStartedRecording {
-                // 0.6s 内松开 = 轻点：按下时开的那段录音留着当纯听写继续录。
-                // 绝不能在这里停——那就变成"按住说话"了。
-                // 手势到这一刻才确认，所以控制器现在才让这段录音现身（开始音 + 悬浮窗 + 灰字预览）。
-                pressStartedRecording = false
+            case .tapConfirm:
+                // 手势到这一刻才确认，所以控制器现在才让这段录音现身
                 Log.info("Hotkey tap (dictation continues)")
                 DispatchQueue.main.async { [weak self] in self?.onPressTapConfirm?() }
-            } else if tapCandidate, isRecording() {
-                // 录音中无论按了多久，松开一律=停止（否则长按≥0.6s 松开会"没反应"）
+            case .stop:
                 Log.info("Hotkey release-stop (recording)")
-                DispatchQueue.main.async { [weak self] in self?.onTapToggle?() }
-            } else if tapCandidate, let t = pressedAt, Date().timeIntervalSince(t) < 0.6 {
+                DispatchQueue.main.async { [weak self] in self?.onReleaseStop?() }
+            case .toggle:
                 Log.info("Hotkey tap")
                 DispatchQueue.main.async { [weak self] in self?.onTapToggle?() }
+            case .none:
+                break
             }
             tapCandidate = false
             pressedAt = nil
         }
+    }
+
+    enum ReleaseAction: Equatable {
+        case none, skillEnd, tapConfirm, stop, toggle
+    }
+
+    /// 松开热键意味着什么（纯函数）。
+    static func releaseAction(skillActive: Bool, pressStartedRecording: Bool, tapCandidate: Bool,
+                              pressedWhileRecording: Bool, isRecording: Bool,
+                              held: TimeInterval?) -> ReleaseAction {
+        if skillActive { return .skillEnd }
+        // 0.6s 内松开 = 轻点：按下时开的那段录音留着当纯听写继续录。
+        // 绝不能在这里停——那就变成"按住说话"了。
+        if pressStartedRecording { return .tapConfirm }
+        guard tapCandidate else { return .none }
+        // 录音中无论按了多久，松开一律=停止（否则长按≥0.6s 松开会"没反应"）
+        if isRecording { return .stop }
+        guard let held = held, held < 0.6 else { return .none }
+        // 按下时在录、松开时已经不在录：这一下本来是要"停"的，绝不能反过来开一轮新录音
+        // （麦克风启动失败时最容易撞上：错误刚摆出来，手指还按在键上）
+        return pressedWhileRecording ? .none : .toggle
     }
 
     private func handleKeyDown(_ event: NSEvent) {

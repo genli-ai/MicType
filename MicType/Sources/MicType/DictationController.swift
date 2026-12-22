@@ -79,22 +79,25 @@ final class DictationController {
     /// 本次录音是否由热键按下触发（按下即录）。只有这种会话才可能升级成指令模式，
     /// 也只有它会在"被当成修饰键用"时被静默丢弃
     private var pressSession = false
-    /// 「按下即录」的这一段是否已经对用户现身（开始音 + 悬浮窗 + 灰字预览）。
+    /// 这一轮「手势确认」与「麦克风就绪」各走到哪了。confirmed = 已经对用户现身：
     /// 按下沿只开静音缓冲，手势确认（松手 = 轻点 / 满 0.6s = 指令）之后才现身——
     /// 否则把热键当修饰键用（右⌥+字母、⌘C/⌘V…）每按一次都要"叮"一声、闪一次悬浮窗。
-    private var pressRevealed = false
+    private var micFlow = MicStartFlow()
     /// 按下沿发现的拦路问题：按下这一刻还不知道用户是要说话还是只把热键当修饰键用，
     /// 所以先记下来，等手势确认了再提示（3.3 之前每一次 ⌥+字母 都会响错误音并把引导窗抢到前台）
     private enum BlockedReason: Equatable {
         /// 当前这一档识别引擎开不了工（本地模型没下载 / 云端没 Key）
         case engine(RecognitionEngineReadiness)
         case accessibility
+        /// 麦克风在手势确认之前就启动失败了
+        case microphone(String)
 
         /// 只进日志，不上界面
         var logName: String {
             switch self {
             case .engine(let readiness): return "engine:\(readiness)"
             case .accessibility: return "accessibility"
+            case .microphone: return "microphone"
             }
         }
     }
@@ -110,9 +113,12 @@ final class DictationController {
     /// 本轮录音的附注（设备变更提前结束 / 到了时长上限 / 静音自动停）：收尾时并进结果提示，
     /// 让用户知道这一段为什么是这样结束的。每条只提示一次，绝不泄漏到下一次录音
     private var sessionNotes: [String] = []
-    /// 录音起点与电平闸门状态（全部只在主线程读写：闸门跑在录音电平回调里，
-    /// 不给音频线程添任何负担）
+    /// 录音起点 = **麦克风就绪那一刻**（第一块真实音频到达），不是按下热键那一刻：
+    /// 蓝牙耳机上两者能差三秒，时长上限与计时都得从真的录得进去算起。nil = 没在录，或还没就绪。
+    /// 它与下面的电平闸门状态全部只在主线程读写，不给音频线程添任何负担
     private var recordingStartedAt: Date?
+    /// 就绪之前已经录进缓冲的那一小截（第一块音频自己的长度），换算采样下标时要加回来
+    private var recordingLeadIn: Double = 0
     private var softHintShown = false
     /// 自动收尾前 30 s 的预警是否已经给过（每轮一次）
     private var finishWarningShown = false
@@ -266,7 +272,7 @@ final class DictationController {
     /// 开始音 / 悬浮窗 / 灰字预览 / 读选区一律推迟到 revealPressSession()。
     func pressStart() {
         guard phase == .idle else { return }
-        pressRevealed = false
+        micFlow = MicStartFlow()
         pressBlockedReason = nil
         // 模型与权限的提示同样推迟：按下这一刻用户很可能只是拿热键当修饰键用，
         // 这时候响错误音、把引导窗抢到前台，等于让他连字都打不成
@@ -293,39 +299,88 @@ final class DictationController {
         revealPressSession()
     }
 
-    /// 让「按下即录」的这一段对用户现身：开始音 + 悬浮窗 + 灰字预览。
+    /// 让「按下即录」的这一段对用户现身：悬浮窗马上出现，开始音等麦克风就绪（见 MicStartFlow）。
     private func revealPressSession() {
-        guard phase == .recording, pressSession, !pressRevealed else { return }
-        pressRevealed = true
-        // 开始音只能放在这里。代价是它会被已经在录的麦克风收进去一小段（≤0.6s 处的一声"叮"）——
-        // 比"每次把热键当修饰键用都响一声"可接受得多。紧接着的 armStartCueGate() 开一道闸门：
-        // 这一声期间的电平既不算"听到人声"（实时判定），对应的采样区间也会在松手时
-        // 从静音闸门的统计里刨掉（否则外放时判的是自己的提示音）。
-        Sounds.playStart()
-        armStartCueGate()
-        overlay.showRecording(command: skillSession)
+        guard phase == .recording, pressSession else { return }
+        perform(micFlow.gestureConfirmed())
+    }
+
+    /// 照 MicStartFlow 说的做。失败不走这里（见 micStartFailed）：那一步要先把整轮收干净
+    private func perform(_ steps: [MicStartFlow.Step]) {
+        for step in steps {
+            switch step {
+            case .reveal:
+                overlay.showRecording(command: skillSession)
+            case .startCue:
+                // 开始音只在"现在说的话录得进去"时响。代价是它会被已经在录的麦克风收进去一小段——
+                // 比"每次把热键当修饰键用都响一声"可接受得多。紧接着的 armStartCueGate() 开一道闸门：
+                // 这一声期间的电平既不算"听到人声"（实时判定），对应的采样区间也会在松手时
+                // 从静音闸门的统计里刨掉（否则外放时判的是自己的提示音）。
+                Sounds.playStart()
+                armStartCueGate()
+            case .schedulePreparing:
+                let generation = self.generation
+                DispatchQueue.main.asyncAfter(deadline: .now() + MicStartFlow.preparingDelay) { [weak self] in
+                    guard let self = self, self.isCurrent(generation), self.phase == .recording,
+                          self.micFlow.preparingDue() else { return }
+                    self.overlay.setMicPreparing(true)
+                }
+            case .hidePreparing:
+                overlay.setMicPreparing(false)
+            case .reportFailure:
+                break
+            }
+        }
+    }
+
+    /// 第一块真实音频到了：从这一刻起才算"在录"
+    private func micBecameReady(_ ready: MicReady) {
+        guard phase == .recording else { return }
+        recordingStartedAt = ready.at
+        recordingLeadIn = ready.leadIn
+        perform(micFlow.micReady())
+    }
+
+    /// 麦克风起不来（没有设备 / 引擎报错 / 8 秒没出声）。先把整轮收干净再说话；
+    /// 手势还没确认时先记着——这一下多半只是拿热键当修饰键用，这时候弹错误等于打断他打字。
+    private func micStartFailed(_ error: MTError) {
+        guard phase == .recording else { return }
+        let steps = micFlow.micFailed()
+        endSession()
+        guard steps.contains(.reportFailure) else {
+            pressSession = true
+            pressBlockedReason = .microphone(error.message)
+            return
+        }
+        overlay.flashError(error)
+        Sounds.playError()
     }
 
     /// 开一道开始音回声闸门。提示音关着就不用开：没有声音就没有回声，
     /// 白白吞掉开头 0.35s 的人声判定没必要。
     private func armStartCueGate() {
-        guard Settings.shared.playSounds else {
-            levelGateUntil = nil
-            cueEchoRange = nil
-            return
-        }
+        levelGateUntil = nil
+        cueEchoRange = nil
+        guard Settings.shared.playSounds, let started = recordingStartedAt else { return }
         let now = Date()
         levelGateUntil = now.addingTimeInterval(Self.startCueGateSeconds)
         // 同一道闸门换算成采样下标，留给 finishRecording 里的 SilenceGate 用
-        guard let started = recordingStartedAt else { return }
-        let from = max(0, now.timeIntervalSince(started))
-        cueEchoRange = Int(from * 16000)..<Int((from + Self.startCueGateSeconds) * 16000)
+        cueEchoRange = MicStartFlow.cueEchoRange(elapsed: now.timeIntervalSince(started),
+                                                 leadIn: recordingLeadIn,
+                                                 gate: Self.startCueGateSeconds)
     }
 
     /// 按下沿记下的拦路问题，等手势确认了才提示；同一问题 10 秒内只提示一次。
     private func reportPressBlocked(_ reason: BlockedReason) {
         pressBlockedReason = nil
         pressSession = false
+        // 麦克风起不来不节流：它不是"设置没配好"，用户每次重试都得知道这次成没成
+        if case .microphone(let message) = reason {
+            Log.info("Press blocked (\(reason.logName))")
+            overlay.flashError(message, action: .dismiss)
+            Sounds.playError()
+            return
+        }
         if let last = lastBlockedPromptAt,
            Date().timeIntervalSince(last) < Self.blockedPromptThrottleSeconds {
             Log.info("Press blocked (\(reason.logName)) — prompt throttled")
@@ -338,6 +393,8 @@ final class DictationController {
             reportEngineNotReady(readiness)
         case .accessibility:
             promptAccessibilityNeeded()
+        case .microphone:
+            break
         }
     }
 
@@ -390,7 +447,7 @@ final class DictationController {
         guard phase == .recording, pressSession, !skillSession else { return }
         skillSession = true
         // 5.2.0：不再换一句「正在听指令…」，胶囊就地多出一行「说出你要改的」
-        if pressRevealed {
+        if micFlow.confirmed {
             overlay.setCommandMode()
         } else {
             revealPressSession()
@@ -430,6 +487,13 @@ final class DictationController {
         if phase == .recording { finishRecording() }
     }
 
+    /// 录音中按下、现在松开 = 停止并输出。和 toggle() 的差别只在 idle：这一下的意思是"停"，
+    /// 而录音可能恰好在按着的时候自己结束了（麦克风启动失败 / 到上限），绝不能反过来开一轮新的
+    func releaseStop() {
+        guard phase != .idle else { return }
+        toggle()
+    }
+
     /// 热键被当成普通修饰键用了（按住期间敲了别的键）：按下即录的那一段必须作废。
     /// 静默丢弃——用户本来就没打算录音，这时候再响一次取消音只是噪音。
     func abortPressSession() {
@@ -442,7 +506,7 @@ final class DictationController {
             // 还卡在权限回调里没真正开录，或按下沿就被模型/权限拦下了：推进代数丢掉那次启动即可
             Log.info("Press-session discarded before recording began")
         }
-        let wasRevealed = pressRevealed
+        let wasRevealed = micFlow.confirmed
         endSession()
         // 没现身过就没有属于自己的悬浮窗可关——这时候 hide() 只会把上一轮还在闪的
         // 「已输入」提示擦掉（把热键当修饰键用的那些次必须完全隐形）
@@ -608,7 +672,7 @@ final class DictationController {
         cloudRetried = false
         skillSession = false
         pressSession = false
-        pressRevealed = false
+        micFlow = MicStartFlow()
         pressBlockedReason = nil
         selectionProbeGeneration = nil
         selectionProbeWaiters = []
@@ -617,6 +681,7 @@ final class DictationController {
         sessionNotes = []
         recordingStartedAt = nil
         levelGateUntil = nil
+        cueEchoRange = nil
         // 取消掉的这一轮不该留下半条耗时草稿给下一轮捡走
         pendingMetric = nil
         phase = .idle
@@ -943,6 +1008,7 @@ final class DictationController {
         let alreadyAuthorized = Permissions.microphoneGranted
         // 授权回调期间这一轮可能已经被作废（按住时敲了别的键 → abortPressSession）
         let entryGeneration = generation
+        let pressedAt = DispatchTime.now()
         pressSession = fromPress
         Permissions.ensureMicrophone { [weak self] granted in
             guard let self = self else { return }
@@ -984,40 +1050,20 @@ final class DictationController {
             // 与 LLMClient.prewarm 一样**不带 Key**，只热 DNS/TLS。
             self.cloudEngine?.prewarm()
             self.recorder.onLevel = { [weak self] level in
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    self.overlay.state.pushLevel(level)
-                    self.checkRecordingLimits(level: level)
-                }
+                guard let self = self else { return }
+                self.overlay.state.pushLevel(level)
+                self.checkRecordingLimits(level: level)
             }
             // 录音中途设备变更且无法恢复时的出口（主线程回调）
             self.recorder.onError = { [weak self] error in
                 self?.handleAudioFault(error.message)
             }
-            // 开始音抢在 recorder.start() 之前起头，但别指望它能躲开麦克风：NSSound.play()
-            // 只是把声音排上队就立刻返回（好处是不推迟录音起点），紧接着装上的 tap 照样会把
-            // 这一声"叮"录进去。所以真正挡住"回声被当成人声"的是下面的 armStartCueGate()。
-            // 代价：启动失败时用户已经听到了开始音，紧接着一声错误音——比丢字可接受得多。
-            // 「按下即录」是唯一的例外：按下这一刻还不知道用户是要说话还是只把热键当修饰键用，
-            // 所以开始音推迟到 revealPressSession()（手势确认之后）。
-            if !fromPress { Sounds.playStart() }
-            // 「测试麦克风」那条自检 5.0.0 随 MicCheck 一起删掉了（设置页上没有麦克风那一段了），
-            // 所以这里不再需要为它让路。
-            do {
-                try self.recorder.start()
-            } catch {
-                self.pressSession = false
-                // 系统那句 localizedDescription 只进日志；屏幕上一句话（UX 方案 §3 H）
-                let shown = (error as? MTError) ?? MTError(UserMessage.microphoneOff)
-                if !(error is MTError) {
-                    Log.warn("Recorder start failed: " + String(error.localizedDescription.prefix(160)))
-                }
-                self.overlay.flashError(shown)
-                Sounds.playError()
-                return
-            }
+            // phase 立刻进 .recording：HotkeyManager 靠它判断松手是"停"还是"开"，Esc 也靠它。
+            // 麦克风此刻还没起来——那件事单独记在 micFlow 里
             self.phase = .recording
-            self.recordingStartedAt = Date()
+            self.micFlow = MicStartFlow()
+            self.recordingStartedAt = nil
+            self.recordingLeadIn = 0
             self.softHintShown = false
             self.finishWarningShown = false
             self.lastClockSecond = -1
@@ -1025,24 +1071,42 @@ final class DictationController {
             self.lastLoudAt = nil
             self.pendingMetric = nil
             self.cloudRetried = false
-            // 上面刚响过的开始音会被这只麦克风录进去 → 开一道回声闸门。
-            // 「按下即录」的那一声推迟到 revealPressSession()，闸门也在那里开。
             self.levelGateUntil = nil
             self.cueEchoRange = nil
-            if !fromPress { self.armStartCueGate() }
             self.autoStopSilence = Settings.shared.autoStopSilenceSeconds
             Log.info("Recording start press=\(fromPress) target=\(self.targetBundleID)"
                      + " autoStopSilence=\(String(format: "%.0f", self.autoStopSilence))s")
-            // 「按下即录」的这一段先不现身：悬浮窗、灰字预览、读选区全部等手势确认
-            // （pressTapConfirm / holdPromote）。菜单等其它入口是用户的明确动作，立刻显示。
+            // 麦克风在后台启动，这里立刻返回。迟到的回调由录音器按会话挡掉，代数再兜一层
+            let session = self.generation
+            self.recorder.start(pressedAt: pressedAt, onReady: { [weak self] ready in
+                guard let self = self, self.isCurrent(session) else { return }
+                self.micBecameReady(ready)
+            }, onFailure: { [weak self] error in
+                guard let self = self, self.isCurrent(session) else { return }
+                self.micStartFailed(error)
+            })
+            // 「按下即录」的这一段先不现身：悬浮窗、开始音、读选区全部等手势确认
+            // （pressTapConfirm / holdPromote）。菜单等其它入口是用户的明确动作，手势等于已经确认，
+            // 悬浮窗立刻显示；但开始音同样要等麦克风就绪，没有例外。
             guard !fromPress else { return }
-            self.overlay.showRecording()
+            self.perform(self.micFlow.gestureConfirmed())
         }
     }
 
     private func finishRecording() {
         guard phase == .recording else { return }
         let samples = recorder.stop()
+        // 麦克风还没就绪就结束了：没有可识别的东西，但用户很可能已经对着它说了一句
+        switch micFlow.stopRoute {
+        case .transcribe:
+            break
+        case .discard:
+            endSession()
+            return
+        case .tellNotReady:
+            tellMicNotReady()
+            return
+        }
         recordingStartedAt = nil
         // 录音已结束，这一段再也不会被"当成修饰键用"而作废了
         pressSession = false
@@ -1071,6 +1135,9 @@ final class DictationController {
             if let fault = takeSessionNote() {
                 overlay.flashWarning(fault)
                 Sounds.playError()
+            } else if micFlow.preparingShown {
+                // 等了半天、刚就绪就松手：他说的话全在就绪之前，这不是误触
+                tellMicNotReady()
             } else {
                 overlay.hide()
             }
@@ -1125,6 +1192,14 @@ final class DictationController {
         startTranscription(engine: engine, samples: samples,
                            faintAudio: faintAudio, isColdStart: isColdStart,
                            tASR: tASR, generation: generation)
+    }
+
+    /// 「麦克风还没就绪」：收干净（实时会话 abandon、代数推进）再提示。
+    /// 要出声：这一轮没响过开始音，眼睛不在屏幕底部的人只有这一声能知道刚才那句没录到
+    private func tellMicNotReady() {
+        endSession()
+        overlay.flashWarning(UserMessage.microphoneNotReady)
+        Sounds.playError()
     }
 
     // 「云端识别中…」那句（transcribingLabel）5.2.0 删掉：「想」形态只是一条光带，不写字

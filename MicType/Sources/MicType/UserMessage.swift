@@ -124,6 +124,10 @@ enum UserMessage {
     static var noMicrophone: String { tr("没有可用的麦克风", "No microphone found.") }
     static var recordingSetupFailed: String { tr("录音初始化失败", "Couldn't set up recording.") }
     static var recordingStartFailed: String { tr("无法启动录音", "Couldn't start recording.") }
+    /// 手势确认 0.25 s 后麦克风还没出声音：悬浮窗右端的附注，就绪即消失（蓝牙耳机上可能要 3 s）
+    static var microphonePreparing: String { tr("麦克风准备中", "Mic starting") }
+    /// 还没就绪就松手 / 再次轻点：一个字都没录到，不能静默吞掉
+    static var microphoneNotReady: String { tr("麦克风还没就绪，再试一次", "Mic wasn't ready. Try again.") }
     static var audioDeviceChanged: String { tr("录音设备已变更，已提前结束", "Audio device changed. Stopped early.") }
 
     // MARK: 录音这一轮的附注
@@ -191,6 +195,7 @@ enum UserMessage {
          commandFailed, draftFailed, selectionUnreadable,
          stoppedAtPart(12, of: 13), partFailed(12),
          noMicrophone, recordingSetupFailed, recordingStartFailed, audioDeviceChanged,
+         microphonePreparing, microphoneNotReady,
          recordingLimitReached, silenceStopped,
          polishFailed, polishDrifted,
          passwordField, noTextField, copiedPressPaste, windowChanged,

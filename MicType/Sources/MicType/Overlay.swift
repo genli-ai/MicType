@@ -40,6 +40,8 @@ final class OverlayState: ObservableObject {
     @Published var clock: String?
     /// 最后 30 s：计时变红并加一句「即将自动收尾」
     @Published var clockWarning = false
+    /// 听 / 指令形态下麦克风还没就绪：红点与波形熄掉（它们的意思是"在录"），右端写一句「麦克风准备中」
+    @Published var micPreparing = false
     /// 「想」形态下的附注。**只在不寻常的时候有**（分段进度、自动重试、Esc 之后在收尾），
     /// 平常的识别 / 润色 / 指令一个字都不写
     @Published var caption: String?
@@ -245,6 +247,7 @@ struct OverlayView: View {
     var body: some View {
         capsule
             .animation(Theme.springOrNone, value: state.phase)
+            .animation(Theme.springOrNone, value: state.micPreparing)
             .opacity(state.presented ? 1 : 0)
             // 出现 = 淡入 + 上移 6 pt；「减弱动态效果」开着就不位移
             .offset(y: state.settled || reduceMotion ? 0 : 6)
@@ -401,7 +404,11 @@ private struct ListeningRow: View {
 
     var body: some View {
         HStack(spacing: 18) {
-            if Theme.reduceMotion {
+            if state.micPreparing {
+                RecordingDot(glow: 0, live: false)
+                WaveformBars(heights: [CGFloat](repeating: 0, count: WaveformModel.barCount))
+                    .opacity(0.35)
+            } else if Theme.reduceMotion {
                 RecordingDot(glow: 1)
                 // 减弱动态效果：只有一根横条随电平变长，不跳、不插值
                 Capsule()
@@ -432,6 +439,12 @@ private struct ListeningRow: View {
     private func trailing(showCount: Bool) -> some View {
         HStack(spacing: 8) {
             HStack(spacing: 18) {
+                if state.micPreparing {
+                    Text(UserMessage.microphonePreparing)
+                        .font(.system(size: 12))
+                        .foregroundColor(Theme.muted)
+                        .fixedSize()
+                }
                 if let clock = state.clock {
                     Text(state.clockWarning ? clock + " · " + OverlayCopy.wrappingUpSoon : clock)
                         .font(.system(size: 12))
@@ -478,10 +491,12 @@ private struct EscKeycap: View {
 private struct RecordingDot: View {
     /// 0–1：呼吸到哪儿了
     let glow: Double
+    /// 红 = 真的在录；麦克风还没就绪时是灰的
+    var live = true
 
     var body: some View {
         Circle()
-            .fill(Theme.danger)
+            .fill(live ? Theme.danger : Theme.muted)
             .frame(width: 10, height: 10)
             .opacity(0.7 + 0.3 * glow)
             .background(
@@ -752,6 +767,7 @@ final class OverlayController {
         state.clock = nil
         state.clockWarning = false
         state.caption = nil
+        state.micPreparing = false
         state.cancelFinishes = false
         state.phase = command ? .command : .listening
         present(context: command ? "command" : "recording")
@@ -761,6 +777,12 @@ final class OverlayController {
     func setCommandMode() {
         guard state.phase == .listening else { return }
         state.phase = .command
+    }
+
+    /// 麦克风还没就绪（蓝牙耳机上可能要三秒）。就绪那一刻置回 false，红点与波形随即亮起来
+    func setMicPreparing(_ on: Bool) {
+        guard state.phase == .listening || state.phase == .command, state.micPreparing != on else { return }
+        state.micPreparing = on
     }
 
     /// 2 分钟起的「已录 / 上限」计时（最后 30 s 带预警）。只在听 / 指令形态下生效

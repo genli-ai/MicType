@@ -585,9 +585,9 @@ final class Settings {
         set { d.set(max(0, newValue), forKey: SettingsKeys.autoStopSilenceSeconds) }
     }
 
-    /// 5.0.0 起**永远跟随系统默认麦克风**（用户 2026-09-22 拍板：设置页只做一个决定）。
-    /// 界面上没有麦克风选择器了，这个属性留着只为一件事：AudioRecorder 那一层还按
-    ///「指定了就用指定的」工作，而它对空串就是"跟随系统默认"。
+    /// 5.0.0 起没有麦克风选择器（用户 2026-09-22 拍板：设置页只做一个决定）。
+    /// 这个属性留着只为一件事：录音那一层还按「指定了就用指定的」工作（见 MicRoute.current），
+    /// 空串 = 跟随系统默认，默认是蓝牙耳机时自动改用内建麦克风。
     var inputDeviceUID: String { "" }
 
     // livePreview（录音中的灰字草稿）5.2.0 删掉：悬浮窗改成右端一个「N 字」计数

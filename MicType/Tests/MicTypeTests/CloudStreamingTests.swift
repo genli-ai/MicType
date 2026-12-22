@@ -564,4 +564,24 @@ final class CloudStreamingTests: XCTestCase {
             XCTAssertEqual(CloudStreamingSession.message(for: .transport("x")), UserMessage.connectionDropped)
         }
     }
+
+    // MARK: - 麦克风慢启动（蓝牙耳机上第一块音频可能 3 秒后才来）
+
+    /// 建连预算只管握手与配置：连上之后迟迟没有音频不算超时，音频来了照常送
+    func testLateFirstAudioDoesNotFailTheSession() {
+        let socket = FakeSocket()
+        let client = makeClient(socket) { $0.setupTimeout = 0.1 }
+        var results: [Result<RealtimeTranscript, RealtimeFailure>] = []
+        client.onFinish = { results.append($0) }
+        client.start()
+        bringUp(client, socket)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertTrue(results.isEmpty)
+        XCTAssertFalse(socket.cancelled)
+        client.append(samples: tone(seconds: 0.2))
+        client.drainForTesting()
+        XCTAssertFalse(socket.appends.isEmpty)
+        client.cancel()
+        client.drainForTesting()
+    }
 }

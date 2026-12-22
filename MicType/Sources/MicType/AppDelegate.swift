@@ -127,6 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkeys.onPressTapConfirm = { [weak self] in self?.dictation.pressTapConfirm() }
         hotkeys.onHoldPromote = { [weak self] in self?.dictation.holdPromote() }
         hotkeys.onPressAbort = { [weak self] in self?.dictation.abortPressSession() }
+        hotkeys.onReleaseStop = { [weak self] in self?.dictation.releaseStop() }
         hotkeys.onSkillEnd = { [weak self] in self?.dictation.skillHoldEnd() }
         hotkeys.onCancel = { [weak self] in self?.dictation.cancel() }
         hotkeys.isRecording = { [weak self] in self?.dictation.isRecording ?? false }

@@ -1,6 +1,7 @@
 import AudioToolbox
 import CoreAudio
 import Foundation
+import IOKit
 
 /// 一台可用的输入设备。**id 只在本次进程有效**（拔了再插就变），所以设置里存的永远是 uid——
 /// UID 跨重启、跨拔插稳定，换机器时读不到就退回系统默认，不会把用户的选择悄悄改成别的麦克风。
@@ -53,7 +54,7 @@ enum InputDevices {
         return list().first { $0.uid == uid }?.id
     }
 
-    private static var defaultDeviceID: AudioDeviceID? {
+    static var defaultDeviceID: AudioDeviceID? {
         var address = globalAddress(kAudioHardwarePropertyDefaultInputDevice)
         var id = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
@@ -61,6 +62,40 @@ enum InputDevices {
                                                 &address, 0, nil, &size, &id)
         guard status == noErr, id != AudioDeviceID(kAudioObjectUnknown) else { return nil }
         return id
+    }
+
+    /// 传输类型（内建 / 蓝牙 / USB…）。查不到返回 nil，调用方一律按"拿不准"处理
+    static func transportType(_ id: AudioDeviceID) -> UInt32? {
+        var address = globalAddress(kAudioDevicePropertyTransportType)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value
+    }
+
+    /// 设备自己报的采样率：换设备之后拿它和 inputNode 读到的硬件采样率对账（见 MicTapFormat）
+    static func nominalSampleRate(_ id: AudioDeviceID) -> Double? {
+        var address = globalAddress(kAudioDevicePropertyNominalSampleRate)
+        var value: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr,
+              value > 0 else { return nil }
+        return value
+    }
+
+    /// 内建麦克风：transport 是 BuiltIn 且真的有输入声道（Mac mini 的内建扬声器也是 BuiltIn）
+    static var builtInInputID: AudioDeviceID? {
+        list().first { transportType($0.id) == kAudioDeviceTransportTypeBuiltIn }?.id
+    }
+
+    /// 笔记本是不是合着盖（合盖时内建麦克风在硬件上就断开了）。台式机没有这个键，读不到算没合盖
+    static var lidClosed: Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return false }
+        defer { IOObjectRelease(root) }
+        let value = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString,
+                                                    kCFAllocatorDefault, 0)?.takeRetainedValue()
+        return (value as? Bool) ?? false
     }
 
     private static func describe(_ id: AudioDeviceID) -> InputDevice? {
@@ -144,5 +179,85 @@ enum InputDevices {
                     AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main, block)
             }
         }
+    }
+}
+
+// MARK: - 这一轮用哪只麦克风
+
+/// 系统默认输入是蓝牙耳机时改用内建麦克风（用户 2026-12-22 拍板，不加开关）。
+///
+/// 证据：用户 Air 上 16 kHz 设备（蓝牙耳机）从按键到装好 tap 要 341–3183 ms，
+/// 12-22 那 11 次几乎等长地卡在 3.1 s（系统切通话模式），同一台机器的 48 kHz 设备是 93–190 ms。
+/// 开口的前三秒录不进去，比"内建麦克风离嘴远一点"糟得多。
+struct MicRoute: Equatable {
+    /// 要改用的设备；nil = 什么都不碰，跟随系统默认
+    var redirectTo: AudioDeviceID?
+    /// 实际在用的 / 系统默认的传输类型。**只进日志**，设备名与 UID 一律不记
+    var inputName: String
+    var defaultName: String
+    var lidClosed = false
+
+    var rerouted: Bool { redirectTo != nil }
+
+    /// 改道走不通时退回系统默认
+    var withoutRedirect: MicRoute {
+        MicRoute(redirectTo: nil, inputName: defaultName, defaultName: defaultName, lidClosed: lidClosed)
+    }
+
+    /// 纯函数：改不改道。**拿不准一律用系统默认**——查不到传输类型、没有内建麦克风（Mac mini）、合着盖
+    static func shouldUseBuiltIn(defaultTransport: UInt32?, hasBuiltInInput: Bool, lidClosed: Bool) -> Bool {
+        guard let transport = defaultTransport, isBluetooth(transport) else { return false }
+        return hasBuiltInInput && !lidClosed
+    }
+
+    static func isBluetooth(_ transport: UInt32) -> Bool {
+        transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    /// 传输类型在日志里的名字
+    static func name(_ transport: UInt32?) -> String {
+        guard let transport = transport else { return "unknown" }
+        switch transport {
+        case kAudioDeviceTransportTypeBuiltIn: return "builtin"
+        case kAudioDeviceTransportTypeBluetooth: return "bluetooth"
+        case kAudioDeviceTransportTypeBluetoothLE: return "bluetoothle"
+        case kAudioDeviceTransportTypeUSB: return "usb"
+        case kAudioDeviceTransportTypeAggregate: return "aggregate"
+        case kAudioDeviceTransportTypeVirtual: return "virtual"
+        case kAudioDeviceTransportTypeAirPlay: return "airplay"
+        case kAudioDeviceTransportTypeHDMI: return "hdmi"
+        case kAudioDeviceTransportTypeDisplayPort: return "displayport"
+        case kAudioDeviceTransportTypeThunderbolt: return "thunderbolt"
+        case kAudioDeviceTransportTypeUnknown: return "unknown"
+        default: return "other"
+        }
+    }
+
+    /// 查一遍系统现在的样子。CoreAudio 查询在蓝牙切换时也可能慢，**只在录音的后台队列上调**
+    static func current() -> MicRoute {
+        let defaultTransport = InputDevices.defaultDeviceID.flatMap { InputDevices.transportType($0) }
+        let lidClosed = InputDevices.lidClosed
+        var route = MicRoute(redirectTo: nil, inputName: name(defaultTransport),
+                             defaultName: name(defaultTransport), lidClosed: lidClosed)
+        // 指定过麦克风的（5.0.0 起恒为空）仍然优先；设备不在就照系统默认走
+        let uid = Settings.shared.inputDeviceUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !uid.isEmpty {
+            if let device = InputDevices.deviceID(forUID: uid) {
+                route.redirectTo = device
+                route.inputName = name(InputDevices.transportType(device))
+            } else {
+                Log.warn("Preferred input device not connected — using system default")
+            }
+            return route
+        }
+        // 设备列表只在默认是蓝牙时才枚举：平时每次按键都查一遍没必要
+        guard let transport = defaultTransport, isBluetooth(transport) else { return route }
+        let builtIn = InputDevices.builtInInputID
+        if shouldUseBuiltIn(defaultTransport: transport, hasBuiltInInput: builtIn != nil,
+                            lidClosed: lidClosed) {
+            route.redirectTo = builtIn
+            route.inputName = name(kAudioDeviceTransportTypeBuiltIn)
+        }
+        return route
     }
 }

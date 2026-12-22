@@ -80,6 +80,15 @@ final class OverlaySnapshotTests: XCTestCase {
                 state.level = 0.6
                 Self.warmWaveform(state)
             }
+            // 麦克风还没就绪（蓝牙耳机上可能要三秒）：红点与波形熄着，右端一句「麦克风准备中」
+            shoot("overlay-preparing-\(tag)", height: 200) { state in
+                state.phase = .listening
+                state.micPreparing = true
+            }
+            shoot("overlay-preparing-command-\(tag)", height: 240) { state in
+                state.phase = .command
+                state.micPreparing = true
+            }
             shoot("overlay-error-\(tag)", height: 200) { state in
                 let message = RecognitionEngineReadiness.cloudKeyMissing(.openai).message
                 state.buttonLabel = RecognitionEngineReadiness.cloudKeyMissing(.openai).overlayAction.label
