@@ -290,7 +290,6 @@ enum SettingsKeys {
     static let playSounds = "playSounds"
     static let restoreClipboard = "restoreClipboard"
     static let autoStopSilenceSeconds = "autoStopSilenceSeconds"  // 静音自动停秒数（0 = 关）
-    static let inputDeviceUID = "inputDeviceUID"            // 指定麦克风的 CoreAudio UID（"" = 系统默认）
     static let livePreview = "livePreview"                 // 录音中悬浮窗灰字草稿：5.2.0 起不再读（灰字整段删了），键留着只为认得旧值
     static let overlayPosition = "overlayPosition"         // 悬浮窗在屏幕上的落点
     static let keepHistory = "keepHistory"                 // 是否把听写结果记进历史（默认开）
@@ -584,11 +583,6 @@ final class Settings {
         get { d.object(forKey: SettingsKeys.autoStopSilenceSeconds) as? Double ?? 0 }
         set { d.set(max(0, newValue), forKey: SettingsKeys.autoStopSilenceSeconds) }
     }
-
-    /// 5.0.0 起没有麦克风选择器（用户 2026-09-22 拍板：设置页只做一个决定）。
-    /// 这个属性留着只为一件事：录音那一层还按「指定了就用指定的」工作（见 MicRoute.current），
-    /// 空串 = 跟随系统默认，默认是蓝牙耳机时自动改用内建麦克风。
-    var inputDeviceUID: String { "" }
 
     // livePreview（录音中的灰字草稿）5.2.0 删掉：悬浮窗改成右端一个「N 字」计数
     // （UX 方案 §3 C，用户 2026-09-29 拍板），开关随之删掉。存储键留着（SettingsKeys.livePreview），

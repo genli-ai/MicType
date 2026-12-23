@@ -1,4 +1,3 @@
-import CoreAudio
 import XCTest
 @testable import MicType
 
@@ -15,9 +14,11 @@ final class AudioRecorderTests: XCTestCase {
         var error: Error?
         /// open 返回之后自己先交一块音频
         var autoAudio = true
+        /// 像真麦克风那样每 20 ms 交一块（320 个采样），直到 close 或 mute
+        var streaming = false
 
         private let lock = NSLock()
-        private var _opens: [AudioDeviceID?] = []
+        private var _opens = 0
         private var _running = false
         private var _closes = 0
         private var _format = MicFormat(sampleRate: 48000, channels: 1)
@@ -25,25 +26,39 @@ final class AudioRecorderTests: XCTestCase {
         private var _openedOnMain = false
 
         private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
-        var opens: [AudioDeviceID?] { locked { _opens } }
+        var opens: Int { locked { _opens } }
         var isRunning: Bool { locked { _running } }
         var closes: Int { locked { _closes } }
         var openedOnMain: Bool { locked { _openedOnMain } }
         func setFormat(_ f: MicFormat) { locked { _format = f } }
         func currentFormat() -> MicFormat? { locked { _format } }
 
-        func open(redirectTo device: AudioDeviceID?,
-                  deliver: @escaping (UnsafeBufferPointer<Float>) -> Void) throws -> MicFormat {
+        private var muted = false
+        /// 通知说一切正常、引擎也说在跑，就是再也不出声（2026-12-23 08:16 那种）
+        func mute() { locked { muted = true } }
+
+        func open(deliver: @escaping (UnsafeBufferPointer<Float>) -> Void,
+                  dropped: @escaping () -> Void) throws -> MicFormat {
             let main = Thread.isMainThread
-            locked { _opens.append(device); _openedOnMain = _openedOnMain || main }
+            locked { _opens += 1; _openedOnMain = _openedOnMain || main }
             gate?.wait()
             if let error = error { throw error }
             locked { _running = true; self.deliver = deliver }
             if autoAudio { emit(1600) }
+            if streaming { pump() }
             return locked { _format }
         }
 
         func close() { locked { _running = false; _closes += 1 } }
+
+        private func pump() {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { [weak self] in
+                guard let self = self, self.isRunning, !self.locked({ self.muted }) else { return }
+                self.emit(320, value: self.value)
+                self.pump()
+            }
+        }
+        var value: Float = 0.1
 
         /// 交一块音频（close 之后也能交：真机上 removeTap 不保证回调已经返回）
         func emit(_ count: Int, value: Float = 0.1) {
@@ -66,9 +81,6 @@ final class AudioRecorderTests: XCTestCase {
             return next
         }
     }
-
-    private static let plain = MicRoute(redirectTo: nil, inputName: "builtin", defaultName: "builtin")
-    private static let rerouted = MicRoute(redirectTo: 42, inputName: "builtin", defaultName: "bluetooth")
 
     /// 一次 start 之后发生的事
     private final class Outcome {
@@ -97,9 +109,26 @@ final class AudioRecorderTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(seconds))
     }
 
-    private func recorder(_ rig: Rig, route: MicRoute = AudioRecorderTests.plain,
-                          timeout: TimeInterval = 8) -> AudioRecorder {
-        AudioRecorder(makeCapture: rig.make, makeRoute: { route }, readyTimeout: timeout)
+    /// 单测用的时限：判据不变，只是把秒缩成零点几秒
+    private static func timing(ready: Double = 8, stall: Double = 1, attempt: Double = 5,
+                               blocked: Double = 5) -> AudioRecorder.Timing {
+        var timing = AudioRecorder.Timing()
+        timing.ready = ready
+        timing.blocked = blocked
+        timing.tick = 0.02
+        timing.recovery.stallAfter = stall
+        timing.recovery.attemptTimeout = attempt
+        return timing
+    }
+
+    private func recorder(_ rig: Rig, timing: AudioRecorder.Timing = AudioRecorderTests.timing()) -> AudioRecorder {
+        AudioRecorder(makeCapture: rig.make, inputName: { "builtin" }, timing: timing)
+    }
+
+    private func mic(streaming: Bool = true) -> FakeCapture {
+        let capture = FakeCapture()
+        capture.streaming = streaming
+        return capture
     }
 
     // MARK: - 正常一轮
@@ -120,9 +149,9 @@ final class AudioRecorderTests: XCTestCase {
         XCTAssertEqual(outcome.ready.count, 1)
         XCTAssertFalse(capture.openedOnMain)
         XCTAssertEqual(recorder.snapshot(fromSampleIndex: 1600, maxCount: 100).count, 100)
-        XCTAssertEqual(recorder.stop().count, 2400)
+        XCTAssertEqual(recorder.stop().samples.count, 2400)
         XCTAssertTrue(waitUntil { !capture.isRunning })
-        XCTAssertTrue(recorder.stop().isEmpty)
+        XCTAssertTrue(recorder.stop().samples.isEmpty)
     }
 
     // MARK: - 慢启动
@@ -135,11 +164,11 @@ final class AudioRecorderTests: XCTestCase {
         let outcome = start(recorder)
         XCTAssertTrue(recorder.isRecording)
         XCTAssertLessThan(Date().timeIntervalSince(began), 0.05)
-        XCTAssertTrue(waitUntil { slow.opens.count == 1 })
+        XCTAssertTrue(waitUntil { slow.opens == 1 })
 
         // 引擎还卡在启动里就停：立刻返回，一个采样都没有
         let stopping = Date()
-        XCTAssertTrue(recorder.stop().isEmpty)
+        XCTAssertTrue(recorder.stop().samples.isEmpty)
         XCTAssertLessThan(Date().timeIntervalSince(stopping), 0.05)
         XCTAssertFalse(recorder.isRecording)
 
@@ -160,7 +189,7 @@ final class AudioRecorderTests: XCTestCase {
         var levels: [Float] = []
         recorder.onLevel = { levels.append($0) }
         let one = start(recorder)
-        XCTAssertTrue(waitUntil { first.opens.count == 1 })
+        XCTAssertTrue(waitUntil { first.opens == 1 })
         _ = recorder.stop()
         let two = start(recorder)
         first.gate?.signal()
@@ -173,7 +202,7 @@ final class AudioRecorderTests: XCTestCase {
         XCTAssertFalse(first.isRunning)
         second.emit(160)
         XCTAssertTrue(waitUntil { two.ready.count == 1 })
-        XCTAssertEqual(recorder.stop().count, 160)
+        XCTAssertEqual(recorder.stop().samples.count, 160)
     }
 
     /// 排在队列里还没轮到就作废了的启动：硬件一下都不碰
@@ -183,7 +212,7 @@ final class AudioRecorderTests: XCTestCase {
         let rig = Rig([first])
         let recorder = self.recorder(rig)
         _ = start(recorder)
-        XCTAssertTrue(waitUntil { first.opens.count == 1 })
+        XCTAssertTrue(waitUntil { first.opens == 1 })
         _ = recorder.stop()
         _ = start(recorder)
         _ = recorder.stop()
@@ -213,7 +242,7 @@ final class AudioRecorderTests: XCTestCase {
     func testWatchdogFailsAStuckStartAndFreesTheNextOne() {
         let stuck = FakeCapture()
         stuck.gate = DispatchSemaphore(value: 0)
-        let recorder = self.recorder(Rig([stuck]), timeout: 0.2)
+        let recorder = self.recorder(Rig([stuck]), timing: Self.timing(ready: 0.2, blocked: 0.15))
         let outcome = start(recorder)
         XCTAssertTrue(waitUntil { !outcome.failures.isEmpty })
         XCTAssertEqual(outcome.failures.map(\.message), [UserMessage.recordingStartFailed])
@@ -230,16 +259,16 @@ final class AudioRecorderTests: XCTestCase {
         settle(0.3)
         XCTAssertTrue(recorder.isRecording)
         XCTAssertTrue(next.failures.isEmpty, "就绪之后看门狗不该再响")
-        XCTAssertEqual(recorder.stop().count, 1600)
+        XCTAssertEqual(recorder.stop().samples.count, 1600)
     }
 
     /// 用户没等到看门狗就松手了，那次启动照样可能把队列占死：到点一样要换队列
     func testAbandonedStuckStartStillFreesTheQueue() {
         let stuck = FakeCapture()
         stuck.gate = DispatchSemaphore(value: 0)
-        let recorder = self.recorder(Rig([stuck]), timeout: 0.2)
+        let recorder = self.recorder(Rig([stuck]), timing: Self.timing(ready: 0.2, blocked: 0.15))
         _ = start(recorder)
-        XCTAssertTrue(waitUntil { stuck.opens.count == 1 })
+        XCTAssertTrue(waitUntil { stuck.opens == 1 })
         _ = recorder.stop()
         settle(0.3)
         let next = start(recorder)
@@ -249,104 +278,217 @@ final class AudioRecorderTests: XCTestCase {
         XCTAssertTrue(waitUntil { stuck.closes > 0 })
     }
 
-    // MARK: - 改用内建麦克风
-
-    func testFailedRerouteFallsBackToTheDefaultOnAFreshEngine() {
-        for error in [MicRerouteRejected(reason: "format mismatch"),
-                      MTError(UserMessage.recordingStartFailed)] as [Error] {
-            let redirected = FakeCapture()
-            redirected.error = error
-            let rig = Rig([redirected])
-            let recorder = self.recorder(rig, route: Self.rerouted)
-            let outcome = start(recorder)
-            XCTAssertTrue(waitUntil { outcome.ready.count == 1 })
-            XCTAssertTrue(outcome.failures.isEmpty)
-            XCTAssertEqual(rig.made.count, 2)
-            XCTAssertEqual(rig.made[0].opens, [42])
-            XCTAssertGreaterThan(rig.made[0].closes, 0)
-            XCTAssertEqual(rig.made[1].opens, [nil])
-
-            // 之后蓝牙换格式：不再重试改道，原引擎重开
-            rig.made[1].setFormat(MicFormat(sampleRate: 16000, channels: 1))
-            rig.made[1].onConfigurationChange?()
-            XCTAssertTrue(waitUntil { rig.made[1].opens.count == 2 })
-            XCTAssertEqual(rig.made[1].opens, [nil, nil])
-            XCTAssertEqual(rig.made.count, 2)
-            _ = recorder.stop()
-        }
-    }
-
-    /// 改道之后一声不出 → 这一轮报失败，本次运行里不再改道
-    func testSilentRerouteIsNotRepeated() {
-        let mute = FakeCapture()
-        mute.autoAudio = false
-        let rig = Rig([mute])
-        let recorder = self.recorder(rig, route: Self.rerouted, timeout: 0.2)
-        let outcome = start(recorder)
-        XCTAssertTrue(waitUntil { !outcome.failures.isEmpty })
+    /// 上一轮卡死、这一轮已经排在它后面了：不必干等，也不必失败一次，自己换条队列起来
+    func testQueuedStartMovesOffABlockedQueue() {
+        let stuck = mic(streaming: false)
+        stuck.gate = DispatchSemaphore(value: 0)
+        let rig = Rig([stuck])
+        let recorder = self.recorder(rig, timing: Self.timing(blocked: 0.2))
+        _ = start(recorder)
+        XCTAssertTrue(waitUntil { stuck.opens == 1 })
+        _ = recorder.stop()
         let next = start(recorder)
-        XCTAssertTrue(waitUntil { next.ready.count == 1 })
-        XCTAssertEqual(rig.made[1].opens, [nil])
+        XCTAssertTrue(waitUntil(1) { next.ready.count == 1 })
+        stuck.gate?.signal()
+        XCTAssertTrue(waitUntil { stuck.closes > 0 && !stuck.isRunning })
+        settle()
+        // 旧队列醒过来之后，排在它后面的那一份启动已经过期，不许再开第三只引擎
+        XCTAssertEqual(rig.made.count, 2)
         _ = recorder.stop()
     }
 
-    /// 改道招来的配置变更：同一只引擎原样重开一次；还没出声又变 → 全新引擎走系统默认
-    func testUnstableRerouteGivesUpAfterOneRetry() {
-        let shaky = FakeCapture()
-        shaky.autoAudio = false
-        let rig = Rig([shaky])
-        let recorder = self.recorder(rig, route: Self.rerouted)
+    // MARK: - 断流
+
+    /// 2026-12-23 08:16：配置变更被判成无害而忽略，引擎报告在跑，却再也没有一块音频
+    func testStallAfterAnIgnoredNotificationReopensOnAFreshEngine() {
+        let first = mic(), second = mic()
+        second.value = 0.2
+        let rig = Rig([first, second])
+        let recorder = self.recorder(rig, timing: Self.timing(stall: 0.15))
         let outcome = start(recorder)
-        XCTAssertTrue(waitUntil { shaky.isRunning })
-        shaky.setFormat(MicFormat(sampleRate: 44100, channels: 1))
-        shaky.onConfigurationChange?()
-        XCTAssertTrue(waitUntil { shaky.opens.count == 2 })
-        XCTAssertEqual(shaky.opens, [42, 42])
-        settle(0.05)
-        shaky.setFormat(MicFormat(sampleRate: 48000, channels: 1))
-        shaky.onConfigurationChange?()
+        var errors = 0
+        recorder.onError = { _ in errors += 1 }
         XCTAssertTrue(waitUntil { outcome.ready.count == 1 })
-        XCTAssertEqual(rig.made.count, 2)
-        XCTAssertEqual(rig.made[1].opens, [nil])
+        settle()
+        first.mute()
+        first.onConfigurationChange?()
+        XCTAssertTrue(first.isRunning, "它自己还说在跑")
+        XCTAssertTrue(waitUntil { second.isRunning })
+        settle()
+        XCTAssertEqual(rig.made.count, 2, "一次断流只重开一次")
+        XCTAssertGreaterThan(first.closes, 0)
+        let samples = recorder.stop().samples
+        XCTAssertEqual(samples.first, 0.1)
+        XCTAssertEqual(samples.last, 0.2)
+        XCTAssertEqual(outcome.ready.count, 1, "重开不该再报一次就绪")
+        XCTAssertEqual(errors, 0)
+    }
+
+    /// 重开之后还是没声：两次就收手，报一次错，已经录到的一个采样都不少
+    func testTwoSilentReopensGiveUpOnce() {
+        let first = mic(streaming: false)
+        let silent = (0..<3).map { _ -> FakeCapture in
+            let capture = mic(streaming: false)
+            capture.autoAudio = false
+            return capture
+        }
+        let rig = Rig([first] + silent)
+        let recorder = self.recorder(rig, timing: Self.timing(stall: 0.1, attempt: 0.15))
+        var errors: [String] = []
+        recorder.onError = { errors.append($0.message) }
+        let outcome = start(recorder)
+        XCTAssertTrue(waitUntil { !errors.isEmpty })
+        settle(0.4)
+        XCTAssertEqual(errors, [UserMessage.audioDeviceChanged])
+        XCTAssertTrue(outcome.failures.isEmpty)
+        XCTAssertEqual(rig.made.count, 3, "首次 + 两次重开")
+        XCTAssertTrue(recorder.isRecording)
+        let take = recorder.stop()
+        XCTAssertEqual(take.samples.count, 1600)
+        XCTAssertGreaterThan(take.wallSeconds, take.recordedSeconds)
+        XCTAssertTrue(waitUntil { rig.made.allSatisfy { !$0.isRunning } })
+    }
+
+    /// 重开当场报错（没有设备）同样是两次
+    func testTwoFailedReopensGiveUpOnce() {
+        let first = mic(streaming: false), bad = FakeCapture(), worse = FakeCapture()
+        bad.error = MTError(UserMessage.noMicrophone)
+        worse.error = MTError(UserMessage.noMicrophone)
+        let rig = Rig([first, bad, worse])
+        let recorder = self.recorder(rig, timing: Self.timing(stall: 0.1))
+        var errors = 0
+        recorder.onError = { _ in errors += 1 }
+        let outcome = start(recorder)
+        XCTAssertTrue(waitUntil { errors > 0 })
+        settle(0.3)
+        XCTAssertEqual(errors, 1)
+        XCTAssertTrue(outcome.failures.isEmpty)
+        XCTAssertEqual(rig.made.count, 3)
+        XCTAssertEqual(recorder.stop().samples.count, 1600)
+    }
+
+    /// 重开卡死：第二次重开不排在它后面；stop 立刻返回；下一次录音照常；醒过来的那只自己关掉
+    func testStuckReopenNeitherBlocksStopNorTheNextTake() {
+        let first = mic(streaming: false), stuck = mic()
+        stuck.gate = DispatchSemaphore(value: 0)
+        let rig = Rig([first, stuck])
+        let recorder = self.recorder(rig, timing: Self.timing(stall: 0.1, blocked: 0.2))
+        let outcome = start(recorder)
+        XCTAssertTrue(waitUntil { outcome.ready.count == 1 && stuck.opens == 1 })
+        let stopping = Date()
+        XCTAssertEqual(recorder.stop().samples.count, 1600)
+        XCTAssertLessThan(Date().timeIntervalSince(stopping), 0.05)
+
+        let next = start(recorder)
+        XCTAssertTrue(waitUntil(1) { next.ready.count == 1 })
+        stuck.gate?.signal()
+        XCTAssertTrue(waitUntil { stuck.closes > 0 && !stuck.isRunning })
+        _ = recorder.stop()
+        XCTAssertTrue(waitUntil { rig.made.allSatisfy { !$0.isRunning } })
+    }
+
+    func testStuckReopenIsRetriedOnAFreshQueue() {
+        let first = mic(streaming: false), stuck = mic(), third = mic()
+        stuck.gate = DispatchSemaphore(value: 0)
+        stuck.value = 0.9
+        third.value = 0.3
+        let rig = Rig([first, stuck, third])
+        let recorder = self.recorder(rig, timing: Self.timing(stall: 0.1, attempt: 0.2))
+        _ = start(recorder)
+        XCTAssertTrue(waitUntil { third.isRunning })
+        // 卡死的那只醒过来开始出声：过期了，它的声音一块都不许混进来
+        stuck.gate?.signal()
+        XCTAssertTrue(waitUntil { stuck.closes > 0 })
+        settle()
+        let samples = recorder.stop().samples
+        XCTAssertFalse(samples.contains(0.9))
+        XCTAssertEqual(samples.last, 0.3)
+    }
+
+    func testNothingReopensAfterStop() {
+        let capture = mic(streaming: false)
+        let rig = Rig([capture])
+        let recorder = self.recorder(rig, timing: Self.timing(stall: 0.1))
+        let outcome = start(recorder)
+        XCTAssertTrue(waitUntil { outcome.ready.count == 1 })
+        _ = recorder.stop()
+        settle(0.4)
+        XCTAssertEqual(rig.made.count, 1)
+        XCTAssertTrue(waitUntil { !capture.isRunning })
+    }
+
+    /// 全零的块不是断流：耳机降噪可能合法地送零，为它反复重开会真的丢字
+    func testAllZeroBlocksDoNotReopen() {
+        let capture = mic()
+        capture.value = 0
+        let rig = Rig([capture])
+        let recorder = self.recorder(rig, timing: Self.timing(stall: 0.15))
+        let outcome = start(recorder)
+        XCTAssertTrue(waitUntil { outcome.ready.count == 1 })
+        settle(0.5)
+        XCTAssertEqual(rig.made.count, 1)
+        _ = recorder.stop()
+    }
+
+    /// 蓝牙要三秒才出声：就绪之前没有"断流"这回事，归启动看门狗管
+    func testSlowStartIsNotAStall() {
+        let slow = mic()
+        slow.gate = DispatchSemaphore(value: 0)
+        let rig = Rig([slow])
+        let recorder = self.recorder(rig, timing: Self.timing(stall: 0.1, attempt: 0.1, blocked: 0.1))
+        let outcome = start(recorder)
+        settle(0.5)
+        XCTAssertEqual(rig.made.count, 1)
+        slow.gate?.signal()
+        XCTAssertTrue(waitUntil { outcome.ready.count == 1 })
+        settle()
+        XCTAssertEqual(rig.made.count, 1)
+        XCTAssertTrue(outcome.failures.isEmpty)
         _ = recorder.stop()
     }
 
     // MARK: - 录音途中换设备
 
     func testConfigurationChangeKeepsTheAudioAlreadyRecorded() {
-        let capture = FakeCapture()
-        let recorder = self.recorder(Rig([capture]))
+        let first = mic(streaming: false), second = mic(streaming: false)
+        let rig = Rig([first, second])
+        let recorder = self.recorder(rig)
         let outcome = start(recorder)
-        XCTAssertTrue(waitUntil { outcome.ready.count == 1 })
+        XCTAssertTrue(waitUntil { outcome.ready.count == 1 && first.isRunning })
+        settle(0.05)
 
         // 无害通知：格式没变、还在跑 → 不打断
-        capture.onConfigurationChange?()
+        first.onConfigurationChange?()
         settle()
-        XCTAssertEqual(capture.opens.count, 1)
+        XCTAssertEqual(rig.made.count, 1)
 
-        capture.setFormat(MicFormat(sampleRate: 16000, channels: 1))
-        capture.onConfigurationChange?()
-        XCTAssertTrue(waitUntil { capture.opens.count == 2 && capture.isRunning })
+        first.setFormat(MicFormat(sampleRate: 16000, channels: 1))
+        first.onConfigurationChange?()
+        XCTAssertTrue(waitUntil { second.isRunning })
         settle()
-        XCTAssertEqual(outcome.ready.count, 1, "重开不该再报一次就绪")
-        XCTAssertEqual(recorder.stop().count, 3200)
+        XCTAssertEqual(outcome.ready.count, 1)
+        XCTAssertFalse(first.isRunning)
+        XCTAssertEqual(recorder.stop().samples.count, 3200)
     }
 
-    /// 重开也失败了：报 onError，已经录到的那半句还拿得到
-    func testBrokenReinstallStillHandsOverTheTake() {
-        let capture = FakeCapture()
-        let recorder = self.recorder(Rig([capture]))
-        var errors: [String] = []
-        recorder.onError = { errors.append($0.message) }
+    /// 每开一只就又变一次：到上限（6 次）收手，不会没完没了
+    func testEndlessConfigurationChangesStopAtTheLimit() {
+        let rig = Rig([])
+        let recorder = self.recorder(rig)
+        var errors = 0
+        recorder.onError = { _ in errors += 1 }
         let outcome = start(recorder)
         XCTAssertTrue(waitUntil { outcome.ready.count == 1 })
-        capture.error = MTError(UserMessage.recordingStartFailed)
-        capture.setFormat(MicFormat(sampleRate: 0, channels: 0))
-        capture.onConfigurationChange?()
-        XCTAssertTrue(waitUntil { !errors.isEmpty })
-        XCTAssertEqual(errors, [UserMessage.audioDeviceChanged])
-        XCTAssertTrue(outcome.failures.isEmpty)
-        XCTAssertTrue(recorder.isRecording)
-        XCTAssertEqual(recorder.stop().count, 1600)
+        for _ in 0..<20 where errors == 0 {
+            let count = rig.made.count
+            guard let last = rig.made.last, waitUntil(3, { last.isRunning }) else { break }
+            settle(0.03)
+            last.setFormat(MicFormat(sampleRate: 16000, channels: 1))
+            last.onConfigurationChange?()
+            waitUntil(1) { rig.made.count > count || errors > 0 }
+        }
+        XCTAssertEqual(errors, 1)
+        XCTAssertEqual(rig.made.count, 7, "首次 + 6 次重开")
+        XCTAssertEqual(recorder.stop().samples.count, 7 * 1600)
     }
 }

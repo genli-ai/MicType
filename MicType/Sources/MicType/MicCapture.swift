@@ -1,17 +1,16 @@
-import AudioToolbox
 import AVFoundation
-import CoreAudio
 
 /// 音频引擎那一层的薄接口：录音器（AudioRecorder）只认它，单测塞假引擎进来真跑
 /// "启动卡三秒""启动到一半被叫停"这些真机上才有的时序。
 ///
-/// 除了 deliver 在音频线程回调、onConfigurationChange 在任意线程回调之外，
+/// 除了 deliver / dropped 在音频线程回调、onConfigurationChange 在任意线程回调之外，
 /// **每个方法都只在录音器的那条后台队列上调**，而且 open 可能一卡就是好几秒。
 protocol MicCapture: AnyObject {
-    /// （可选）换设备 → 装 tap → 启动，返回装 tap 时的格式。同一个对象 close 之后可以再 open 一次。
+    /// 按系统此刻的默认输入装 tap 并启动，返回装 tap 时的格式。一个对象只开一次，重开就换新的。
     /// - deliver: 一块 16 kHz 单声道采样（音频线程）
-    func open(redirectTo device: AudioDeviceID?,
-              deliver: @escaping (UnsafeBufferPointer<Float>) -> Void) throws -> MicFormat
+    /// - dropped: 来了一块但转换不出东西（音频线程）。只计数，不许静默吞掉
+    func open(deliver: @escaping (UnsafeBufferPointer<Float>) -> Void,
+              dropped: @escaping () -> Void) throws -> MicFormat
     /// 摘 tap、停引擎、放开麦克风。没开着也可以调
     func close()
     var isRunning: Bool { get }
@@ -26,11 +25,6 @@ struct MicFormat: Equatable {
     var channels: UInt32
 }
 
-/// 改用指定设备没成：上层记一行 WARN，用一个全新的引擎退回系统默认
-struct MicRerouteRejected: Error {
-    let reason: String
-}
-
 /// 装 tap 用什么采样率。纯函数。
 ///
 /// 这里错一次就是**崩溃**：tap 的采样率和硬件对不上时 installTap 抛的是 NSException，Swift 接不住。
@@ -38,16 +32,10 @@ struct MicRerouteRejected: Error {
 /// （2026-12-22 实测，拿去装 tap 当场崩），换设备之后它也可能还停在旧设备上。
 /// 所以一律以 `inputFormat(forBus:)`（硬件）为准。
 enum MicTapFormat {
-    /// 跟随系统默认：nil = 没有能用的麦克风
+    /// nil = 没有能用的麦克风
     static func systemDefault(hardware: MicFormat, output: MicFormat) -> MicFormat? {
         guard hardware.sampleRate > 0, hardware.channels > 0, output.channels > 0 else { return nil }
         return MicFormat(sampleRate: hardware.sampleRate, channels: output.channels)
-    }
-
-    /// 改用了别的设备：硬件采样率还要和那台设备自己报的对得上，对不上（或查不到）就放弃改道
-    static func rerouted(hardware: MicFormat, output: MicFormat, nominalRate: Double?) -> MicFormat? {
-        guard let nominal = nominalRate, abs(nominal - hardware.sampleRate) < 1 else { return nil }
-        return systemDefault(hardware: hardware, output: output)
     }
 }
 
@@ -55,7 +43,7 @@ enum MicTapFormat {
 final class AVMicCapture: MicCapture {
 
     private var engine: AVAudioEngine?
-    /// tap 是否还挂在 inputNode 上：空 removeTap 会出问题，重开 / 关闭前要准确知道
+    /// tap 是否还挂在 inputNode 上：空 removeTap 会出问题，关闭前要准确知道
     private var tapInstalled = false
     private var configObserver: NSObjectProtocol?
 
@@ -76,32 +64,16 @@ final class AVMicCapture: MicCapture {
     /// 关键：converter / outFormat 全部作为闭包捕获的**局部常量**交给音频线程，
     /// 实时回调里一个 self 的可变属性都不读——removeTap 不保证 block 已返回，
     /// 读了就会和 close() 并发读写同一引用（TSan 必报，线上表现为偶发崩溃）。
-    func open(redirectTo device: AudioDeviceID?,
-              deliver: @escaping (UnsafeBufferPointer<Float>) -> Void) throws -> MicFormat {
-        let engine = self.engine ?? AVAudioEngine()
+    func open(deliver: @escaping (UnsafeBufferPointer<Float>) -> Void,
+              dropped: @escaping () -> Void) throws -> MicFormat {
+        let engine = AVAudioEngine()
         self.engine = engine
         let input = engine.inputNode
-        // 选麦克风必须**赶在读格式和装 tap 之前**：inputNode 的格式是跟着当前设备走的
-        if let device = device { try Self.select(device, on: input) }
-
         let hardware = Self.format(input.inputFormat(forBus: 0))
         let output = Self.format(input.outputFormat(forBus: 0))
-        let format: MicFormat
-        if let device = device {
-            let nominal = InputDevices.nominalSampleRate(device)
-            guard let rerouted = MicTapFormat.rerouted(hardware: hardware, output: output,
-                                                       nominalRate: nominal) else {
-                throw MicRerouteRejected(reason: "format mismatch hardware=\(Int(hardware.sampleRate)) "
-                                         + "nominal=\(nominal.map { String(Int($0)) } ?? "?") "
-                                         + "ch=\(hardware.channels)/\(output.channels)")
-            }
-            format = rerouted
-        } else {
-            guard let plain = MicTapFormat.systemDefault(hardware: hardware, output: output) else {
-                Log.warn("Audio input has no usable format rate=\(Int(hardware.sampleRate)) ch=\(hardware.channels)")
-                throw MTError(UserMessage.noMicrophone)
-            }
-            format = plain
+        guard let format = MicTapFormat.systemDefault(hardware: hardware, output: output) else {
+            Log.warn("Audio input has no usable format rate=\(Int(hardware.sampleRate)) ch=\(hardware.channels)")
+            throw MTError(UserMessage.noMicrophone)
         }
 
         guard let inFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
@@ -117,7 +89,8 @@ final class AVMicCapture: MicCapture {
         // 观察者要抢在启动之前装：蓝牙耳机就是在启动的那几秒里换的格式
         observe(engine)
         input.installTap(onBus: 0, bufferSize: 4096, format: inFormat) { pcm, _ in
-            AVMicCapture.convert(pcm, converter: converter, outFormat: outFormat, deliver: deliver)
+            AVMicCapture.convert(pcm, converter: converter, outFormat: outFormat,
+                                 deliver: deliver, dropped: dropped)
         }
         tapInstalled = true
 
@@ -161,29 +134,13 @@ final class AVMicCapture: MicCapture {
         MicFormat(sampleRate: f.sampleRate, channels: f.channelCount)
     }
 
-    /// 把 inputNode 钉到指定设备上，并回读确认真的换过去了
-    private static func select(_ device: AudioDeviceID, on input: AVAudioInputNode) throws {
-        guard let unit = input.audioUnit else { throw MicRerouteRejected(reason: "no audio unit") }
-        var id = device
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
-                                          kAudioUnitScope_Global, 0, &id, size)
-        guard status == noErr else { throw MicRerouteRejected(reason: "select status=\(status)") }
-        var actual = AudioDeviceID(kAudioObjectUnknown)
-        let readBack = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
-                                            kAudioUnitScope_Global, 0, &actual, &size)
-        guard readBack == noErr, actual == device else {
-            throw MicRerouteRejected(reason: "device did not switch status=\(readBack)")
-        }
-    }
-
     /// 音频线程：重采样成 16 kHz 单声道 Float32（识别要的格式）再交出去
     private static func convert(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter,
                                 outFormat: AVAudioFormat,
-                                deliver: (UnsafeBufferPointer<Float>) -> Void) {
+                                deliver: (UnsafeBufferPointer<Float>) -> Void, dropped: () -> Void) {
         let ratio = outFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-        guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return }
+        guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return dropped() }
 
         var consumed = false
         let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
@@ -198,9 +155,9 @@ final class AVMicCapture: MicCapture {
 
         var error: NSError?
         let status = converter.convert(to: out, error: &error, withInputFrom: inputBlock)
-        guard status != .error, error == nil, let channel = out.floatChannelData else { return }
+        guard status != .error, error == nil, let channel = out.floatChannelData else { return dropped() }
         let n = Int(out.frameLength)
-        guard n > 0 else { return }
+        guard n > 0 else { return dropped() }
         deliver(UnsafeBufferPointer(start: channel[0], count: n))
     }
 }

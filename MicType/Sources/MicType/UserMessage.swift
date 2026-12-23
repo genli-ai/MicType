@@ -135,6 +135,11 @@ enum UserMessage {
     static var recordingLimitReached: String { tr("已到录音上限", "Reached the recording limit.") }
     static var silenceStopped: String { tr("静音，已自动结束", "Silence detected. Stopped.") }
 
+    /// 录到的比墙钟少了一截（设备断过流）：字是交付了，但中间缺了一段，得当面说
+    static var audioGap: String { tr("中间有几秒没录到", "A few seconds weren't recorded.") }
+    /// 录了 30 秒以上却几乎没认出字：两家识别都一样，问题在麦克风这头
+    static var barelyRecognized: String { tr("录了很久却没几个字，检查麦克风", "Long take, few words. Check your mic.") }
+
     // MARK: 润色
 
     static var polishFailed: String { tr("润色失败，已给原文", "Polish failed. Raw text inserted.") }
@@ -196,7 +201,7 @@ enum UserMessage {
          stoppedAtPart(12, of: 13), partFailed(12),
          noMicrophone, recordingSetupFailed, recordingStartFailed, audioDeviceChanged,
          microphonePreparing, microphoneNotReady,
-         recordingLimitReached, silenceStopped,
+         recordingLimitReached, silenceStopped, audioGap, barelyRecognized,
          polishFailed, polishDrifted,
          passwordField, noTextField, copiedPressPaste, windowChanged,
          revertAppGone, rawCopiedPressPaste,

@@ -2,49 +2,16 @@ import CoreAudio
 import XCTest
 @testable import MicType
 
-/// 选麦克风、开始音 / 准备提示的时机、松手去向——三块纯函数。
+/// 装 tap 的格式、开始音 / 准备提示的时机、松手去向——三块纯函数。
 final class MicStartFlowTests: XCTestCase {
 
-    // MARK: 用哪只麦克风
+    // MARK: 传输类型（只进日志）
 
-    func testBluetoothDefaultMovesToTheBuiltInMicrophone() {
-        for transport in [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE] {
-            XCTAssertTrue(MicRoute.shouldUseBuiltIn(defaultTransport: transport, hasBuiltInInput: true,
-                                                    lidClosed: false))
-            // Mac mini 没有内建麦克风；合着盖的笔记本内建麦克风是断开的
-            XCTAssertFalse(MicRoute.shouldUseBuiltIn(defaultTransport: transport, hasBuiltInInput: false,
-                                                     lidClosed: false))
-            XCTAssertFalse(MicRoute.shouldUseBuiltIn(defaultTransport: transport, hasBuiltInInput: true,
-                                                     lidClosed: true))
-        }
-    }
-
-    /// 拿不准（查不到 / 未知 / 用户自己接的 USB 麦克风、声卡、虚拟设备）一律尊重系统默认
-    func testAnythingElseKeepsTheSystemDefault() {
-        let others: [UInt32?] = [nil, kAudioDeviceTransportTypeUnknown, kAudioDeviceTransportTypeBuiltIn,
-                                 kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypeAggregate,
-                                 kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeAirPlay]
-        for transport in others {
-            XCTAssertFalse(MicRoute.shouldUseBuiltIn(defaultTransport: transport, hasBuiltInInput: true,
-                                                     lidClosed: false), MicRoute.name(transport))
-        }
-    }
-
-    func testRouteLogNames() {
-        XCTAssertEqual(MicRoute.name(nil), "unknown")
-        XCTAssertEqual(MicRoute.name(kAudioDeviceTransportTypeBluetooth), "bluetooth")
-        let route = MicRoute(redirectTo: 7, inputName: "builtin", defaultName: "bluetooth", lidClosed: false)
-        XCTAssertTrue(route.rerouted)
-        XCTAssertFalse(route.withoutRedirect.rerouted)
-        XCTAssertEqual(route.withoutRedirect.inputName, "bluetooth")
-    }
-
-    /// 在这台机器上真查一遍，只要求不崩、不改道（开发机的默认输入不会恰好是蓝牙；是的话跳过）
-    func testCurrentRouteIsQueryable() throws {
-        let route = MicRoute.current()
-        try XCTSkipIf(route.defaultName.hasPrefix("bluetooth"), "默认输入正好是蓝牙")
-        XCTAssertFalse(route.rerouted)
-        XCTAssertEqual(route.inputName, route.defaultName)
+    func testTransportNames() {
+        XCTAssertEqual(MicTransport.name(nil), "unknown")
+        XCTAssertEqual(MicTransport.name(kAudioDeviceTransportTypeBluetooth), "bluetooth")
+        XCTAssertEqual(MicTransport.name(kAudioDeviceTransportTypeBuiltIn), "builtin")
+        XCTAssertFalse(MicTransport.currentDefault().isEmpty)
     }
 
     // MARK: 装 tap 的采样率（错一次就是 NSException 崩溃）
@@ -53,14 +20,7 @@ final class MicStartFlowTests: XCTestCase {
         // 换设备之后 outputFormat 还停在蓝牙的 16k
         let hardware = MicFormat(sampleRate: 48000, channels: 1)
         let stale = MicFormat(sampleRate: 16000, channels: 1)
-        XCTAssertEqual(MicTapFormat.rerouted(hardware: hardware, output: stale, nominalRate: 48000), hardware)
         XCTAssertEqual(MicTapFormat.systemDefault(hardware: hardware, output: stale), hardware)
-    }
-
-    func testRerouteIsAbandonedWhenRatesDisagree() {
-        let hardware = MicFormat(sampleRate: 16000, channels: 1)
-        XCTAssertNil(MicTapFormat.rerouted(hardware: hardware, output: hardware, nominalRate: 48000))
-        XCTAssertNil(MicTapFormat.rerouted(hardware: hardware, output: hardware, nominalRate: nil))
     }
 
     /// 没有麦克风的 Mac mini 实测：硬件 0 Hz / 0 ch，outputFormat 却报 44100 / 2——拿后者装 tap 当场崩
@@ -74,7 +34,7 @@ final class MicStartFlowTests: XCTestCase {
     func testRealCaptureWithoutAnyInputDeviceFailsCleanly() throws {
         try XCTSkipIf(InputDevices.defaultDeviceID != nil, "这台机器有麦克风，不在单测里打开它")
         let capture = AVMicCapture()
-        XCTAssertThrowsError(try capture.open(redirectTo: nil, deliver: { _ in })) { error in
+        XCTAssertThrowsError(try capture.open(deliver: { _ in }, dropped: {})) { error in
             XCTAssertEqual((error as? MTError)?.message, UserMessage.noMicrophone)
         }
         capture.close()

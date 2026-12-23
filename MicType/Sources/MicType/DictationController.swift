@@ -1095,7 +1095,8 @@ final class DictationController {
 
     private func finishRecording() {
         guard phase == .recording else { return }
-        let samples = recorder.stop()
+        let take = recorder.stop()
+        let samples = take.samples
         // 麦克风还没就绪就结束了：没有可识别的东西，但用户很可能已经对着它说了一句
         switch micFlow.stopRoute {
         case .transcribe:
@@ -1113,6 +1114,13 @@ final class DictationController {
         // 上一轮的保底快照绝不带进这一轮（Esc 那条路会拿它去落历史）
         deliveredDraft = ""
         let duration = Double(samples.count) / 16000.0
+        // 中间断过流、少录了一截：字照常交付，但要说出来。已经有「录音设备已变更」就不重复说第二遍
+        if MicHealth.missingAudio(wallSeconds: take.wallSeconds, recordedSeconds: duration),
+           !sessionNotes.contains(UserMessage.audioDeviceChanged) {
+            Log.warn("Recording is missing audio wall=\(String(format: "%.1f", take.wallSeconds))s "
+                     + "recorded=\(String(format: "%.1f", duration))s")
+            addSessionNote(UserMessage.audioGap)
+        }
 
         // 电平判据一趟算完，交给 SilenceGate 这条纯函数决定这段音频的去向（判据与理由见 SilenceGate）。
         // 开始音的回声先刨掉：那一声是 MicType 自己放的，外放时足以把"压根没开口"顶成 .faint
@@ -1312,6 +1320,13 @@ final class DictationController {
                     Sounds.playError()
                     return
                 }
+                // 录了很久却几乎没有字：两家识别都救不了，问题在麦克风那头，别让他以为自己说的都在里面
+                let seconds = Double(samples.count) / 16000.0
+                let characters = OverlayCopy.countCharacters(transcribed)
+                if outcome.isComplete, MicHealth.barelyRecognized(seconds: seconds, characters: characters) {
+                    Log.warn("Barely recognized audio=\(Int(seconds))s chars=\(characters)")
+                    self.addSessionNote(UserMessage.barelyRecognized)
+                }
                 // 词汇表"错写=正写"硬替换：进入润色/指令之前先做确定性纠正
                 let rawText = TextPostProcessor.applyVocabReplacements(transcribed)
                 guard !rawText.isEmpty else {
@@ -1319,7 +1334,8 @@ final class DictationController {
                     self.cancelSafetyRaw = nil
                     // 这里和静音闸门不同：音频过了电平闸门、识别也真跑过一遍，却什么都没出来
                     // ——这不是误触，是实打实的一次失败，和其它失败出口一样要出声。
-                    self.overlay.flashWarning(faintAudio ? UserMessage.tooQuiet : UserMessage.nothingHeard)
+                    let empty = faintAudio ? UserMessage.tooQuiet : UserMessage.nothingHeard
+                    self.overlay.flashWarning(self.takeSessionNote().map { $0 + tr("；", "; ") + empty } ?? empty)
                     Sounds.playError()
                     return
                 }

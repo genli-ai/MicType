@@ -1,4 +1,3 @@
-import AudioToolbox
 import Foundation
 
 /// 一次录音会话的采样缓冲。tap 闭包直接捕获它，不经过 AudioRecorder 的属性——
@@ -7,16 +6,11 @@ import Foundation
 private final class RecordingBuffer {
     private let lock = NSLock()
     private var samples: [Float] = []
-    private var receivedAny = false
 
-    /// 返回这是不是本次会话的第一块（＝麦克风真的开始收音了）
-    func append(_ ptr: UnsafeBufferPointer<Float>) -> Bool {
+    func append(_ ptr: UnsafeBufferPointer<Float>) {
         lock.lock()
-        defer { lock.unlock() }
         samples.append(contentsOf: ptr)
-        let first = !receivedAny
-        receivedAny = true
-        return first
+        lock.unlock()
     }
 
     var count: Int {
@@ -55,90 +49,140 @@ struct MicReady {
     let leadIn: Double
 }
 
-/// 一次录音的后台半边：开引擎、装 tap、应付换设备、拆引擎。
-/// 每次录音新建一个，**作废靠它自己的 cancelled 标记**，不靠任何全局代数。
+/// 一次录音的结果
+struct MicTake {
+    let samples: [Float]
+    /// 就绪（第一块音频的开头）到停下，墙上的钟走了多少秒。和 samples 的长度一比就知道中间丢没丢
+    let wallSeconds: Double
+
+    var recordedSeconds: Double { Double(samples.count) / 16000.0 }
+}
+
+extension DispatchTime {
+    /// 单调时钟的秒数
+    fileprivate var seconds: Double { Double(uptimeNanoseconds) / 1_000_000_000 }
+}
+
+/// 引擎干活的一条串行队列，外加"现在这件活干了多久"——开引擎的系统调用可能一去不回
+/// （用户 Air 上挂过 584 秒），所以得知道这条队列还能不能用。
+private final class MicWorker {
+    private let queue = DispatchQueue(label: "mictype.microphone", qos: .userInitiated)
+    private let lock = NSLock()
+    private var busySince: Double?
+
+    func run(_ job: @escaping () -> Void) {
+        queue.async {
+            self.mark(DispatchTime.now().seconds)
+            job()
+            self.mark(nil)
+        }
+    }
+
+    private func mark(_ time: Double?) {
+        lock.lock()
+        busySince = time
+        lock.unlock()
+    }
+
+    /// 手上这件活已经干了多少秒；nil = 闲着
+    var busySeconds: Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        return busySince.map { DispatchTime.now().seconds - $0 }
+    }
+}
+
+/// 一次录音的后台半边：开引擎、装 tap、拆引擎。每次录音新建一个。
+///
+/// **每开一次引擎就换一个 epoch**，只有当前 epoch 的那只引擎说话算数：
+/// 卡在旧队列里的那次启动终于返回时，看见自己过期了就自己关掉；旧引擎迟到的音频块也直接丢，
+/// 不会和新引擎的声音叠在一起。作废（cancelled）同理。
 private final class MicSession {
 
     enum Event {
         case ready(MicReady)
         case level(Float)
-        /// 麦克风起不来 / 换设备后接不回来
-        case failed(MTError)
+        /// 开引擎当场报错
+        case openFailed(MTError, epoch: Int)
+        /// 当前这只引擎的设备 / 格式变了，已经收不到东西
+        case configurationChanged(epoch: Int)
     }
 
-    let queue: DispatchQueue
     let buffer = RecordingBuffer()
     let pressedAt: DispatchTime
-    private let createdAt = DispatchTime.now()
+    let startedAt = DispatchTime.now()
     private let makeCapture: () -> MicCapture
-    private let makeRoute: () -> MicRoute
-    private let allowReroute: Bool
+    private let inputName: () -> String
 
     // MARK: 只在主线程读写
 
     var isReady = false
+    /// 已经走过 onError：等上层来收尾，别再动引擎
+    var isBroken = false
+    var recovery: MicRecovery
     var onReady: ((MicReady) -> Void)?
     var onFailure: ((MTError) -> Void)?
     /// 事件出口（主线程）。启动之前设一次，之后不改
     var onEvent: ((MicSession, Event) -> Void)?
+    private var worker: MicWorker?
 
     // MARK: 锁保护（主线程、后台队列、音频线程都会碰）
 
-    private struct Trace {
+    private struct State {
         var cancelled = false
-        var returned = false
-        var route: MicRoute?
+        /// 最新一次开引擎的编号
+        var epoch = 0
+        /// 最近一次真的轮到执行的编号（== epoch 才说明当前这次已经开始，不是还在排队）
+        var begunEpoch = 0
+        var capture: MicCapture?
+        var format: MicFormat?
+
+        // 日志与断流判据
+        var input: String?
         var queuedMs: Int?
         var routeMs: Int?
         var engineStartMs: Int?
         var engineStartedAt: DispatchTime?
         var firstAudioAt: DispatchTime?
+        var leadIn: Double = 0
+        var lastBlockAt: DispatchTime?
+        var longestGap: Double = 0
+        var dropped = 0
     }
     private let lock = NSLock()
-    private var _trace = Trace()
-    private func withTrace<T>(_ body: (inout Trace) -> T) -> T {
+    private var _state = State()
+    private func withState<T>(_ body: (inout State) -> T) -> T {
         lock.lock()
         defer { lock.unlock() }
-        return body(&_trace)
+        return body(&_state)
     }
 
-    // MARK: 只在 queue 上读写
-
-    private var capture: MicCapture?
-    private var installedFormat: MicFormat?
-    private var route = MicRoute(redirectTo: nil, inputName: "unknown", defaultName: "unknown")
-    /// 改道之后、第一块音频到达之前，配置又变了几次（见 configurationChanged）
-    private var earlyChanges = 0
-    /// 这一轮改道已经失败过：之后再来配置变更也不重试。蓝牙启动时格式本来就会变几次，
-    /// 每变一次都重走"改道 → 失败 → 退回"会没完没了
-    private var rerouteGivenUp = false
-
-    init(queue: DispatchQueue, pressedAt: DispatchTime, allowReroute: Bool,
-         makeCapture: @escaping () -> MicCapture, makeRoute: @escaping () -> MicRoute) {
-        self.queue = queue
+    init(pressedAt: DispatchTime, limits: MicRecovery.Limits,
+         makeCapture: @escaping () -> MicCapture, inputName: @escaping () -> String) {
         self.pressedAt = pressedAt
-        self.allowReroute = allowReroute
+        self.recovery = MicRecovery(limits: limits)
         self.makeCapture = makeCapture
-        self.makeRoute = makeRoute
+        self.inputName = inputName
     }
 
-    var isCancelled: Bool { withTrace { $0.cancelled } }
-    /// 启动那一步是不是已经返回了（没返回 = 这条队列还被它占着）
-    var launchReturned: Bool { withTrace { $0.returned } }
-    var wasRerouted: Bool { withTrace { $0.route?.rerouted ?? false } }
+    var epoch: Int { withState { $0.epoch } }
+    /// 当前这次开引擎还在队列里排着，一下都没动
+    var isQueued: Bool { withState { $0.begunEpoch != $0.epoch } }
+    var lastBlockAt: Double? { withState { $0.lastBlockAt?.seconds } }
+
+    private func isCurrent(_ epoch: Int) -> Bool { withState { !$0.cancelled && $0.epoch == epoch } }
 
     /// 日志字段。每一步各自的耗时，加起来约等于 sincePressMs；没走到的那几步是「-」
     var logFields: String {
-        let trace = withTrace { $0 }
+        let state = withState { $0 }
         func text(_ ms: Int?) -> String { ms.map(String.init) ?? "-" }
-        let firstAudio = trace.firstAudioAt.flatMap { at in
-            trace.engineStartedAt.map { Self.ms(from: $0, to: at) }
+        let firstAudio = state.firstAudioAt.flatMap { at in
+            state.engineStartedAt.map { Self.ms(from: $0, to: at) }
         }
-        return "input=\(trace.route?.inputName ?? "-") default=\(trace.route?.defaultName ?? "-") "
-            + "rerouted=\(trace.route?.rerouted ?? false) lidClosed=\(trace.route?.lidClosed ?? false) "
-            + "queuedMs=\(text(trace.queuedMs)) routeMs=\(text(trace.routeMs)) "
-            + "engineStartMs=\(text(trace.engineStartMs)) firstAudioMs=\(text(firstAudio)) "
-            + "sincePressMs=\(Self.ms(from: pressedAt, to: trace.firstAudioAt ?? .now()))"
+        return "input=\(state.input ?? "-") "
+            + "queuedMs=\(text(state.queuedMs)) routeMs=\(text(state.routeMs)) "
+            + "engineStartMs=\(text(state.engineStartMs)) firstAudioMs=\(text(firstAudio)) "
+            + "sincePressMs=\(Self.ms(from: pressedAt, to: state.firstAudioAt ?? .now()))"
     }
 
     private static func ms(from: DispatchTime, to: DispatchTime) -> Int {
@@ -148,155 +192,144 @@ private final class MicSession {
 
     // MARK: 主线程入口
 
-    func launch() { queue.async { self.open() } }
+    /// 开（或重开）引擎。第一次启动、断流、配置变更、换队列，全都走这一个入口
+    func open(on worker: MicWorker) {
+        self.worker = worker
+        let epoch = withState { state -> Int in
+            state.epoch += 1
+            return state.epoch
+        }
+        worker.run { self.perform(epoch, on: worker) }
+    }
 
-    /// 立刻作废；拆引擎排到后台。启动还卡着时这一下就排在它后面，
-    /// 而 open() 自己返回时也会看标记——两头都管，不会留下一只橙点常亮的引擎
+    /// 立刻作废；拆引擎排到后台。开引擎还卡着时这一下就排在它后面，
+    /// 而 perform() 自己返回时也会看标记——两头都管，不会留下一只橙点常亮的引擎
     func cancel() {
-        withTrace { $0.cancelled = true }
-        queue.async { self.tearDown() }
+        withState { $0.cancelled = true }
+        worker?.run { self.takeCapture()?.close() }
+    }
+
+    /// 停下来那一刻的体检数字（停之前取）。levels 之外的部分都是现成的计数，不占主线程
+    func finish(samples: [Float]) -> (take: MicTake, log: String)? {
+        let now = DispatchTime.now()
+        let state = withState { $0 }
+        guard let first = state.firstAudioAt else { return nil }
+        let take = MicTake(samples: samples, wallSeconds: now.seconds - first.seconds + state.leadIn)
+        let tail = state.lastBlockAt.map { now.seconds - $0.seconds } ?? 0
+        let log = "input=\(state.input ?? "-") rate=\(Int(state.format?.sampleRate ?? 0)) "
+            + String(format: "wallS=%.1f recordedS=%.1f ", take.wallSeconds, take.recordedSeconds)
+            + "reopens=\(recovery.reopens) longestGapMs=\(Int(max(state.longestGap, tail) * 1000)) "
+            + "dropped=\(state.dropped)"
+        return (take, log)
     }
 
     // MARK: 后台队列
 
-    private func open() {
-        withTrace { $0.queuedMs = Self.ms(from: createdAt, to: .now()) }
-        // 排队期间就作废了的：一下硬件都不碰
-        guard !isCancelled else {
-            withTrace { $0.returned = true }
-            return
+    private func perform(_ epoch: Int, on worker: MicWorker) {
+        // 排队期间就作废 / 被换掉了的：一下硬件都不碰
+        guard isCurrent(epoch) else { return }
+        withState {
+            $0.begunEpoch = epoch
+            if $0.queuedMs == nil { $0.queuedMs = Self.ms(from: startedAt, to: .now()) }
         }
-        do {
-            try openCapture(reusing: nil, route: resolveRoute())
-            withTrace { $0.returned = true }
-            if isCancelled {
-                tearDown()
-                Log.info("Mic closed after a late start (already cancelled) " + logFields)
-            }
-        } catch {
-            withTrace { $0.returned = true }
-            tearDown()
-            post(.failed((error as? MTError) ?? MTError(UserMessage.recordingStartFailed)))
-        }
-    }
+        takeCapture()?.close()
+        guard isCurrent(epoch) else { return }
 
-    private func resolveRoute() -> MicRoute {
         let started = DispatchTime.now()
-        var route = makeRoute()
-        if !allowReroute || rerouteGivenUp { route = route.withoutRedirect }
-        withTrace { if $0.routeMs == nil { $0.routeMs = Self.ms(from: started, to: .now()) } }
-        return route
-    }
-
-    /// 开引擎。改道没成（格式对不上 / 起不来）→ 用一个**全新的**引擎退回系统默认试一次：
-    /// 被换过设备的那个引擎里留着旧设备的格式，接着用就是崩溃的温床
-    private func openCapture(reusing old: MicCapture?, route wanted: MicRoute) throws {
-        let started = DispatchTime.now()
-        withTrace { $0.route = wanted }
-        if wanted.rerouted {
-            do {
-                try openOnce(old ?? makeCapture(), route: wanted, startedAt: started)
-                return
-            } catch {
-                let reason = (error as? MicRerouteRejected)?.reason ?? "engine start failed"
-                Log.warn("Mic reroute to \(wanted.inputName) failed — using the system default reason=\(reason)")
-                rerouteGivenUp = true
-                guard !isCancelled else { return }
-                try openOnce(makeCapture(), route: wanted.withoutRedirect, startedAt: started)
-                return
-            }
+        let input = inputName()
+        let routed = DispatchTime.now()
+        withState {
+            $0.input = input
+            if $0.routeMs == nil { $0.routeMs = Self.ms(from: started, to: routed) }
         }
-        try openOnce(old ?? makeCapture(), route: wanted, startedAt: started)
-    }
 
-    private func openOnce(_ capture: MicCapture, route: MicRoute, startedAt: DispatchTime) throws {
-        self.route = route
-        withTrace { $0.route = route }
+        // 每次都用**全新的**引擎：断过流的那只报告"在跑、格式没变"却再也不出声，接着用没有意义
+        let capture = makeCapture()
         capture.onConfigurationChange = { [weak self, weak capture] in
-            guard let self = self else { return }
             // 通知可能在启动途中就来：一律排到这条队列后面，等启动返回了再看
-            self.queue.async {
-                guard let capture = capture else { return }
-                self.configurationChanged(capture)
+            worker.run {
+                guard let self = self, let capture = capture else { return }
+                self.checkConfiguration(capture, epoch: epoch)
             }
         }
-        // 音频线程只碰缓冲和这个闭包捕获的东西；事件一律回主线程再认会话
-        let buffer = self.buffer
         let format: MicFormat
         do {
-            format = try capture.open(redirectTo: route.redirectTo) { [weak self] samples in
-                let first = buffer.append(samples)
-                self?.received(samples, first: first)
-            }
+            format = try capture.open(
+                deliver: { [weak self] samples in self?.received(samples, epoch: epoch) },
+                dropped: { [weak self] in self?.withState { $0.dropped += 1 } })
         } catch {
             capture.close()
-            throw error
+            post(.openFailed((error as? MTError) ?? MTError(UserMessage.recordingStartFailed), epoch: epoch))
+            return
         }
-        self.capture = capture
-        installedFormat = format
-        withTrace {
-            if $0.engineStartMs == nil {
-                $0.engineStartMs = Self.ms(from: startedAt, to: .now())
-                $0.engineStartedAt = .now()
+        let installed = withState { state -> Bool in
+            guard !state.cancelled, state.epoch == epoch else { return false }
+            state.capture = capture
+            state.format = format
+            if state.engineStartMs == nil {
+                state.engineStartMs = Self.ms(from: routed, to: .now())
+                state.engineStartedAt = .now()
             }
+            return true
+        }
+        guard installed else {
+            capture.close()
+            Log.info("Mic closed after a late start (cancelled or replaced) tookMs="
+                     + "\(Self.ms(from: started, to: .now()))")
+            return
         }
         // 前缀不许改：耗时统计脚本按它解析
-        Log.info("Audio tap installed rate=\(Int(format.sampleRate)) ch=\(format.channels) "
-                 + "input=\(route.inputName) rerouted=\(route.rerouted)")
+        Log.info("Audio tap installed rate=\(Int(format.sampleRate)) ch=\(format.channels) input=\(input)")
     }
 
-    /// 输入设备变了：旧 tap 的格式已经对不上，按新格式重开。缓冲不动——用户前半句话必须留着
-    private func configurationChanged(_ source: MicCapture) {
-        guard let capture = capture, capture === source, !isCancelled else { return }
+    private func checkConfiguration(_ capture: MicCapture, epoch: Int) {
+        let installed = withState { state -> MicFormat? in
+            guard !state.cancelled, state.epoch == epoch, state.capture === capture else { return nil }
+            return state.format
+        }
+        guard let installed = installed else { return }
         let now = capture.currentFormat()
-        if capture.isRunning, let now = now, now == installedFormat {
-            // 格式没变、引擎还在跑（常见的无害通知）：不打断，避免白白丢一小段音频
+        if capture.isRunning, now == installed {
+            // 格式没变、引擎还在跑（常见的无害通知）：不打断，避免白白丢一小段音频。
+            // 它要是嘴上说在跑、其实不出声了，断流检查一秒后会发现
             Log.info("Audio configuration change ignored (format unchanged, engine running)")
             return
         }
-        let kept = String(format: "%.2f", Double(buffer.count) / 16000.0)
         Log.warn("Audio configuration changed rate=\(Int(now?.sampleRate ?? 0)) ch=\(now?.channels ?? 0)"
-                 + " — reinstalling tap (kept \(kept)s)")
-        capture.close()
-        self.capture = nil
-
-        // 重开时重新选一次设备：录到一半才接上的 AirPods 同样不该把这句话拖进三秒的空白
-        var wanted = resolveRoute()
-        if wanted.rerouted, route.rerouted, buffer.count == 0 {
-            // 改道本身就可能招来一条变更通知，同一个引擎原样再开一次通常就稳了；
-            // 还没出声就又变 = 这条路走不通，别来回折腾，退回系统默认
-            earlyChanges += 1
-            if earlyChanges > 1 {
-                Log.warn("Mic reroute unstable before first audio — using the system default")
-                rerouteGivenUp = true
-                wanted = wanted.withoutRedirect
-            }
-        }
-        // 设备没换就接着用同一个引擎（5.5.0 以前的做法）；换了设备就换新引擎
-        let reusable = wanted.redirectTo == route.redirectTo ? capture : nil
-        do {
-            try openCapture(reusing: reusable, route: wanted)
-            if isCancelled { tearDown() }
-        } catch {
-            Log.error("Audio tap reinstall failed: \((error as? MTError)?.message ?? "\(error)")")
-            tearDown()
-            post(.failed((error as? MTError) ?? MTError(UserMessage.recordingStartFailed)))
-        }
+                 + " (kept \(String(format: "%.2f", Double(buffer.count) / 16000.0))s)")
+        post(.configurationChanged(epoch: epoch))
     }
 
-    private func tearDown() {
-        capture?.close()
-        capture = nil
+    private func takeCapture() -> MicCapture? {
+        withState { state in
+            let capture = state.capture
+            state.capture = nil
+            return capture
+        }
     }
 
     // MARK: 音频线程
 
-    private func received(_ samples: UnsafeBufferPointer<Float>, first: Bool) {
+    private func received(_ samples: UnsafeBufferPointer<Float>, epoch: Int) {
         guard !samples.isEmpty else { return }
-        if first {
-            withTrace { $0.firstAudioAt = .now() }
-            post(.ready(MicReady(at: Date(), leadIn: Double(samples.count) / 16000.0)))
+        let leadIn = Double(samples.count) / 16000.0
+        let first = withState { state -> Bool? in
+            guard !state.cancelled else { return nil }
+            guard state.epoch == epoch else {
+                state.dropped += 1
+                return nil
+            }
+            let now = DispatchTime.now()
+            if let last = state.lastBlockAt { state.longestGap = max(state.longestGap, now.seconds - last.seconds) }
+            state.lastBlockAt = now
+            guard state.firstAudioAt == nil else { return false }
+            state.firstAudioAt = now
+            state.leadIn = leadIn
+            return true
         }
+        guard let first = first else { return }
+        buffer.append(samples)
+        if first { post(.ready(MicReady(at: Date(), leadIn: leadIn))) }
         // 计算 RMS 音量
         var sum: Float = 0
         for v in samples { sum += v * v }
@@ -309,46 +342,52 @@ private final class MicSession {
     }
 }
 
-/// 麦克风录音，产出 16kHz 单声道 Float32（识别模型需要的格式）。
+/// 麦克风录音，产出 16kHz 单声道 Float32（识别模型需要的格式）。系统默认输入是什么就用什么。
 ///
-/// **对外只在主线程调用，回调也都在主线程**；引擎的创建、启动、停止、重装全在后台队列
+/// **对外只在主线程调用，回调也都在主线程**；引擎的创建、启动、停止、重开全在后台队列
 /// （见 MicSession）。5.5.0 之前这些在主线程同步跑：蓝牙耳机上 engine.start() 一卡就是 3.1 秒，
 /// 悬浮窗、提示音、松键事件全部排队，按住说指令还会被判成轻点。
 final class AudioRecorder {
 
+    struct Timing {
+        /// 8 秒还没出声就算启动失败：实测最慢的蓝牙是 3.2 秒，两倍多的余量
+        var ready: Double = 8
+        /// 队列上一件活干了这么久还没完，就当它回不来了，后面的活换一条队列
+        var blocked: Double = 5
+        /// 看护定时器多久看一眼
+        var tick: Double = 0.25
+        var recovery = MicRecovery.Limits()
+    }
+
     /// 录音音量回调（0~1），用于悬浮窗波形动画
     var onLevel: ((Float) -> Void)?
-    /// 录音期间音频链路不可恢复地断了（换设备后重装 tap 失败）。
+    /// 录音期间音频链路不可恢复地断了（重开也救不回来）。
     /// 上层应当拿已经录到的采样收尾，而不是干等一个再也不会来数据的录音。
     var onError: ((MTError) -> Void)?
 
-    /// 8 秒还没出声就算启动失败：实测最慢的蓝牙是 3.2 秒，两倍多的余量
-    static let defaultReadyTimeout: TimeInterval = 8
-
     private let makeCapture: () -> MicCapture
-    private let makeRoute: () -> MicRoute
-    private let readyTimeout: TimeInterval
+    private let inputName: () -> String
+    private let timing: Timing
 
     private var session: MicSession?
-    /// 引擎干活的队列。被某次启动彻底卡死时整条换掉（见 watchdog）
-    private var queue = AudioRecorder.makeQueue()
-    /// 改用内建麦克风之后一直不出声，这次运行里就别再改了：
-    /// 慢三秒的耳机麦克风也好过每次都等满 8 秒再报错
-    private var rerouteDisabled = false
+    private var worker = MicWorker()
+    /// 卡死之后被换下来的队列。留着只为数一数还有几个没返回（见 stuckStarts）
+    private var retiredWorkers: [MicWorker] = []
+    /// 看护这一次录音的定时器。放主线程：电平回调在断流时本身就停了，后台队列又可能正被卡着
+    private var timer: Timer?
 
-    /// 参数只给单测换：假引擎、假路由、短一点的看门狗
+    /// 参数只给单测换：假引擎、短一点的时限
     init(makeCapture: @escaping () -> MicCapture = { AVMicCapture() },
-         makeRoute: @escaping () -> MicRoute = { MicRoute.current() },
-         readyTimeout: TimeInterval = AudioRecorder.defaultReadyTimeout) {
+         inputName: @escaping () -> String = { MicTransport.currentDefault() },
+         timing: Timing = Timing()) {
         self.makeCapture = makeCapture
-        self.makeRoute = makeRoute
-        self.readyTimeout = readyTimeout
+        self.inputName = inputName
+        self.timing = timing
     }
 
-    deinit { session?.cancel() }
-
-    private static func makeQueue() -> DispatchQueue {
-        DispatchQueue(label: "mictype.microphone", qos: .userInitiated)
+    deinit {
+        timer?.invalidate()
+        session?.cancel()
     }
 
     var isRecording: Bool { session != nil }
@@ -359,22 +398,24 @@ final class AudioRecorder {
                onReady: @escaping (MicReady) -> Void,
                onFailure: @escaping (MTError) -> Void) {
         guard session == nil else { return }
-        let session = MicSession(queue: queue, pressedAt: pressedAt, allowReroute: !rerouteDisabled,
-                                 makeCapture: makeCapture, makeRoute: makeRoute)
+        replaceWorker(ifBusyFor: timing.blocked)
+        let session = MicSession(pressedAt: pressedAt, limits: timing.recovery,
+                                 makeCapture: makeCapture, inputName: inputName)
         session.onReady = onReady
         session.onFailure = onFailure
         session.onEvent = { [weak self] session, event in self?.handle(event, from: session) }
         self.session = session
-        session.launch()
-        DispatchQueue.main.asyncAfter(deadline: .now() + readyTimeout) { [weak self, weak session] in
-            guard let self = self, let session = session else { return }
-            self.watchdog(session)
-        }
+        session.open(on: worker)
+
+        let timer = Timer(timeInterval: timing.tick, repeats: true) { [weak self] _ in self?.tick() }
+        // .common：菜单展开、拖动窗口时也要照看
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     /// 迟到的事件在这里挡掉：不是当前这次录音发出来的，一律当没发生
     private func handle(_ event: MicSession.Event, from session: MicSession) {
-        guard session === self.session else { return }
+        guard session === self.session, !session.isBroken else { return }
         switch event {
         case .ready(let ready):
             guard !session.isReady else { return }
@@ -383,47 +424,113 @@ final class AudioRecorder {
             session.onReady?(ready)
         case .level(let level):
             onLevel?(level)
-        case .failed(let error):
-            if session.isReady {
-                // 引擎已经停了，再"录"下去只有静音。会话留着：上层随后 stop() 依然拿得到
-                // 已经录到的采样，用半句话出结果，好过让用户对着死掉的麦克风一直说。
-                onError?(MTError(UserMessage.audioDeviceChanged))
-            } else {
+        case .openFailed(let error, let epoch):
+            guard epoch == session.epoch else { return }
+            guard session.isReady else {
                 Log.warn("Mic start failed " + session.logFields)
                 fail(session, with: error)
+                return
             }
+            Log.warn("Mic reopen failed reason=\(error.message)")
+            act(on: session.recovery.openFailed(), session, reason: "reopen failed")
+        case .configurationChanged(let epoch):
+            guard epoch == session.epoch else { return }
+            act(on: session.recovery.configurationChanged(now: DispatchTime.now().seconds), session,
+                reason: "configuration changed")
         }
     }
 
-    private func watchdog(_ session: MicSession) {
-        // 这一条**不看会话还在不在**：被用户松手作废的那次启动照样可能把队列占死
-        let stuck = !session.launchReturned
-        if stuck, session.queue === queue {
-            queue = Self.makeQueue()
-            Log.warn("Mic queue replaced: a start is still blocked after \(Int(readyTimeout))s")
+    private func tick() {
+        guard let session = session, !session.isBroken else { return }
+        // 自己这次还排着队，前面那件（多半是上一轮的启动）却回不来了：换条队列重新排
+        if session.isQueued, replaceWorker(ifBusyFor: timing.blocked) {
+            session.open(on: worker)
         }
-        guard session === self.session, !session.isReady else { return }
-        Log.warn("Mic start timed out blocked=\(stuck) " + session.logFields)
-        if session.wasRerouted, !rerouteDisabled {
-            rerouteDisabled = true
-            Log.warn("Mic reroute disabled for this run (no audio from the built-in microphone)")
+        let now = DispatchTime.now().seconds
+        guard session.isReady, let lastBlockAt = session.lastBlockAt else {
+            guard now - session.startedAt.seconds >= timing.ready else { return }
+            Log.warn("Mic start timed out blocked=\(worker.busySeconds != nil) " + session.logFields)
+            fail(session, with: MTError(UserMessage.recordingStartFailed))
+            return
         }
-        fail(session, with: MTError(UserMessage.recordingStartFailed))
+        act(on: session.recovery.check(now: now, lastBlockAt: lastBlockAt), session,
+            reason: "no audio for \(Int((now - lastBlockAt) * 1000))ms")
+    }
+
+    /// 重开的唯一出口：断流和配置变更都到这里
+    private func act(on action: MicRecovery.Action, _ session: MicSession, reason: String) {
+        switch action {
+        case .none:
+            return
+        case .reopen:
+            Log.warn("Mic reopening #\(session.recovery.reopens) reason=\(reason) "
+                     + "kept=\(String(format: "%.2f", recordedDuration))s")
+            // 上一次重开等到超时还占着队列 = 卡死了，这一次不能排在它后面
+            if session.recovery.failures > 0 { replaceWorker(ifBusyFor: 0) }
+            session.open(on: worker)
+        case .giveUp:
+            Log.error("Mic gave up reopens=\(session.recovery.reopens) reason=\(reason) "
+                      + "kept=\(String(format: "%.2f", recordedDuration))s")
+            if session.recovery.failures > 0 { replaceWorker(ifBusyFor: 0) }
+            guard session.isReady else {
+                fail(session, with: MTError(UserMessage.recordingStartFailed))
+                return
+            }
+            // 再"录"下去只有静音。会话留着：上层随后 stop() 依然拿得到已经录到的采样，
+            // 用半句话出结果，好过让用户对着死掉的麦克风一直说。
+            session.isBroken = true
+            stopTimer()
+            onError?(MTError(UserMessage.audioDeviceChanged))
+        }
+    }
+
+    @discardableResult
+    private func replaceWorker(ifBusyFor limit: Double) -> Bool {
+        guard let busy = worker.busySeconds, busy >= limit else { return false }
+        Log.warn("Mic queue replaced: still blocked after \(Int(busy * 1000))ms")
+        retiredWorkers = retiredWorkers.filter { $0.busySeconds != nil } + [worker]
+        worker = MicWorker()
+        return true
+    }
+
+    /// 此刻还有几次开 / 关引擎的调用没有返回。2026-12-23 录音"采样数满、内容坏"的那几次，
+    /// 全落在一个启动挂了 584 秒的那段时间里（因果未坐实）——下次再坏，先看这个数
+    private var stuckStarts: Int {
+        (retiredWorkers + [worker]).filter { $0.busySeconds != nil }.count
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
     }
 
     private func fail(_ session: MicSession, with error: MTError) {
         self.session = nil
+        stopTimer()
         session.cancel()
         session.onFailure?(error)
     }
 
-    /// 停止并**立刻**返回 16kHz 采样。拆引擎在后台做——哪怕它此刻还卡在启动里，也不等。
-    func stop() -> [Float] {
-        guard let session = session else { return [] }
+    /// 停止并**立刻**返回 16kHz 采样。拆引擎在后台做——哪怕它此刻还卡在启动或重开里，也不等。
+    @discardableResult
+    func stop() -> MicTake {
+        guard let session = session else { return MicTake(samples: [], wallSeconds: 0) }
         self.session = nil
-        if !session.isReady { Log.info("Mic start cancelled before ready " + session.logFields) }
+        stopTimer()
+        // 要在 cancel 之前数：cancel 自己就会往队列里排一件拆引擎的活
+        let stuck = stuckStarts
         session.cancel()
-        return session.buffer.drain()
+        let samples = session.buffer.drain()
+        guard session.isReady, let (take, log) = session.finish(samples: samples) else {
+            Log.info("Mic start cancelled before ready " + session.logFields)
+            return MicTake(samples: samples, wallSeconds: 0)
+        }
+        // 600 秒是 960 万个采样，扫一遍放后台（数组只是多一个引用，不复制）
+        DispatchQueue.global(qos: .utility).async {
+            let levels = MicHealth.levels(samples)
+            Log.info("Mic health \(log) stuckStarts=\(stuck) zeroPct=\(levels.zeroPercent) rmsDb=\(levels.cells.joined(separator: ","))")
+        }
+        return take
     }
 
     var recordedDuration: Double {
