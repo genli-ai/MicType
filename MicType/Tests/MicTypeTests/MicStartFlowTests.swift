@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreAudio
 import XCTest
 @testable import MicType
@@ -39,6 +40,108 @@ final class MicStartFlowTests: XCTestCase {
         }
         capture.close()
         XCTAssertFalse(capture.isRunning)
+    }
+
+    // MARK: 任意声道数（聚合设备 / 虚拟声卡）
+
+    private let rates: [Double] = [16000, 24000, 44100, 48000]
+
+    /// 每块 4096 帧喂几块，返回 16 kHz 输出和丢掉的块数。signal(声道, 第几帧) 给出采样
+    private func run(channels: UInt32, rate: Double = 48000, blocks: Int = 6,
+                     signal: (Int, Int) -> Float) throws -> (samples: [Float], dropped: Int) {
+        let format = try XCTUnwrap(MicTapFormat.make(MicFormat(sampleRate: rate, channels: channels)))
+        let converter = try XCTUnwrap(MicConverter(sampleRate: rate))
+        var samples: [Float] = []
+        var dropped = 0
+        for block in 0..<blocks {
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
+            buffer.frameLength = 4096
+            let data = try XCTUnwrap(buffer.floatChannelData)
+            for c in 0..<Int(channels) {
+                for i in 0..<4096 { data[c][i * buffer.stride] = signal(c, block * 4096 + i) }
+            }
+            converter.convert(buffer, deliver: { samples += $0 }, dropped: { dropped += 1 })
+        }
+        return (samples, dropped)
+    }
+
+    private func tone(_ frame: Int, rate: Double = 48000) -> Float {
+        0.5 * Float(sin(2 * Double.pi * 440 * Double(frame) / rate))
+    }
+
+    /// 掐掉开头：重采样滤波器刚起步那几毫秒不算
+    private func peak(_ samples: [Float]) -> Float { samples.dropFirst(400).map(abs).max() ?? 0 }
+
+    /// 5.5.1 / 5.5.2：3 声道的格式建不出来，录音每次都起不来
+    func testAnyChannelCountCanBeRecorded() throws {
+        for channels: UInt32 in [1, 2, 3, 4, 9] {
+            for rate in rates {
+                let format = MicTapFormat.make(MicFormat(sampleRate: rate, channels: channels))
+                XCTAssertEqual(format?.channelCount, channels, "ch=\(channels) rate=\(rate)")
+                XCTAssertEqual(format?.sampleRate, rate)
+                guard format != nil else { continue }
+                let last = Int(channels) - 1
+                let result = try run(channels: channels, rate: rate) { c, i in c == last ? tone(i, rate: rate) : 0 }
+                XCTAssertEqual(peak(result.samples), 0.5, accuracy: 0.02, "ch=\(channels) rate=\(rate)")
+                XCTAssertEqual(result.dropped, 0)
+            }
+        }
+    }
+
+    /// 系统自己报的格式采样率对得上就原样用；停在旧设备上的不许用（采样率错 = 崩溃）
+    func testSystemFormatIsReusedOnlyWhenItMatchesTheHardware() throws {
+        let wanted = MicFormat(sampleRate: 48000, channels: 3)
+        let same = try XCTUnwrap(MicTapFormat.make(wanted))
+        XCTAssertTrue(MicTapFormat.make(wanted, output: same) === same)
+        let stale = try XCTUnwrap(MicTapFormat.make(MicFormat(sampleRate: 16000, channels: 3)))
+        XCTAssertEqual(MicTapFormat.make(wanted, output: stale)?.sampleRate, 48000)
+    }
+
+    /// 真麦克风可能在任何一个声道，其余是纯零：不许录成静音，也不许掉 9.5 dB
+    func testVoiceOnAnySingleChannelKeepsItsLevel() throws {
+        for channels: UInt32 in [2, 3] {
+            for live in 0..<Int(channels) {
+                let result = try run(channels: channels) { c, i in c == live ? tone(i) : 0 }
+                XCTAssertEqual(peak(result.samples), 0.5, accuracy: 0.02, "ch=\(channels) live=\(live)")
+                XCTAssertEqual(result.dropped, 0)
+            }
+        }
+    }
+
+    func testIdenticalChannelsDoNotClip() throws {
+        let result = try run(channels: 3) { _, i in tone(i) }
+        XCTAssertEqual(peak(result.samples), 0.5, accuracy: 0.02)
+    }
+
+    /// 全零照常交付：算进 dropped 的话，断流检查会误以为麦克风没出声
+    func testSilenceIsStillDelivered() throws {
+        let result = try run(channels: 3) { _, _ in 0 }
+        XCTAssertGreaterThan(result.samples.count, 7000)
+        XCTAssertTrue(result.samples.allSatisfy { $0 == 0 })
+        XCTAssertEqual(result.dropped, 0)
+    }
+
+    /// 录到一半另一个声道才出声：接着录，除数只增不减。顺带用交错排列和变化的声道数各走一遍
+    func testDownmixDivisorOnlyGrows() {
+        var downmix = MicDownmix()
+        func mix(_ frames: [[Float]], channels: Int) -> [Float] {
+            var interleaved = frames.flatMap { $0 }
+            var out = [Float](repeating: 9, count: frames.count)
+            interleaved.withUnsafeMutableBufferPointer { all in
+                let pointers = (0..<channels).map { all.baseAddress! + $0 }
+                downmix.mix(pointers, count: channels, frames: frames.count, stride: channels, into: &out)
+            }
+            return out
+        }
+        XCTAssertEqual(mix([[0, 0, 0], [0, 0, 0]], channels: 3), [0, 0])
+        XCTAssertEqual(downmix.heardCount, 0)
+        XCTAssertEqual(mix([[0, 0.5, 0], [0, -0.5, 0]], channels: 3), [0.5, -0.5])
+        XCTAssertEqual(downmix.heardCount, 1)
+        XCTAssertEqual(mix([[0, 0.5, 0], [0, 0.5, 0.25]], channels: 3), [0.25, 0.375])
+        XCTAssertEqual(downmix.heardCount, 2)
+        XCTAssertEqual(mix([[0, 0.5, 0]], channels: 3), [0.25], "静下来的声道仍然算数，音量不跳回去")
+        XCTAssertEqual(mix([[0, 0.5]], channels: 2), [0.25], "声道变少也不越界")
+        XCTAssertEqual(downmix.heardCount, 2)
     }
 
     // MARK: 开始音 / 准备提示

@@ -37,6 +37,119 @@ enum MicTapFormat {
         guard hardware.sampleRate > 0, hardware.channels > 0, output.channels > 0 else { return nil }
         return MicFormat(sampleRate: hardware.sampleRate, channels: output.channels)
     }
+
+    /// 把上面定好的采样率 / 声道数变成装 tap 用的格式，声道数不限。
+    ///
+    /// AVAudioFormat 不带声道布局的那个构造器，超过 2 声道一律返回 nil。5.5.1 起就栽在这里：
+    /// 用户机器报 3 声道（从哪来的还没证实），连着 4 次录音都起不来。
+    /// - output: inputNode 自己报的格式。超过 2 声道、采样率又和硬件一致时直接用它：
+    ///   和这条总线自己的格式一模一样，装 tap 就没有对不上的余地（对不上是接不住的崩溃）。
+    ///   采样率对不上（换设备后它可能是旧的）才用"离散布局"自己建一个
+    static func make(_ format: MicFormat, output: AVAudioFormat? = nil) -> AVAudioFormat? {
+        guard format.channels > 2 else {
+            return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
+                                 channels: format.channels, interleaved: false)
+        }
+        if let output = output, output.sampleRate == format.sampleRate, output.channelCount == format.channels,
+           output.commonFormat == .pcmFormatFloat32, !output.isInterleaved {
+            return output
+        }
+        guard let layout = AVAudioChannelLayout(
+            layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | format.channels) else { return nil }
+        return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
+                             interleaved: false, channelLayout: layout)
+    }
+}
+
+/// 多声道混成单声道：各声道相加 ÷ 本次录音里**出过声的**声道数。纯逻辑，只在音频线程用。
+///
+/// 不能交给 AVAudioConverter：它多声道转单声道只取第 0 声道（2026-12-25 实测，2 声道也是），
+/// 真麦克风排在聚合设备的后面几个声道时就录成全零。
+/// 除数不用总声道数：1 个真麦克风 + 2 个恒为零的虚拟声道会平白低 9.5 dB；
+/// 也不能不除：三个声道内容相同就爆音。"出过声"只增不减，音量才不会来回跳。
+struct MicDownmix {
+    private var heard: [Bool] = []
+    var heardCount: Int { heard.filter { $0 }.count }
+
+    /// - stride: 同一声道相邻两个采样隔几个 Float（不交错 = 1，交错 = 声道数）
+    mutating func mix(_ channels: UnsafePointer<UnsafeMutablePointer<Float>>, count: Int,
+                      frames: Int, stride: Int, into out: UnsafeMutablePointer<Float>) {
+        while heard.count < count { heard.append(false) }
+        for i in 0..<frames { out[i] = 0 }
+        for c in 0..<count {
+            let samples = channels[c]
+            var sounding = heard[c]
+            for i in 0..<frames {
+                let v = samples[i * stride]
+                if v != 0 { sounding = true }
+                out[i] += v
+            }
+            heard[c] = sounding
+        }
+        // 全零时一个都没出过声：输出本来就是零，别去除以 0
+        let divisor = heardCount
+        guard divisor > 1 else { return }
+        for i in 0..<frames { out[i] /= Float(divisor) }
+    }
+}
+
+/// 一块 tap 音频 → 16 kHz 单声道 Float32（识别要的格式）。每次 open 新建一个，
+/// 由 tap 闭包捕获，只在音频线程用
+final class MicConverter {
+    private let mono: AVAudioFormat
+    private let outFormat: AVAudioFormat
+    private let converter: AVAudioConverter
+    private var downmix = MicDownmix()
+
+    /// - sampleRate: 装 tap 的采样率
+    init?(sampleRate: Double) {
+        guard let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                                       channels: 1, interleaved: false),
+              let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000,
+                                            channels: 1, interleaved: false),
+              let converter = AVAudioConverter(from: mono, to: outFormat) else { return nil }
+        self.mono = mono
+        self.outFormat = outFormat
+        self.converter = converter
+    }
+
+    func convert(_ buffer: AVAudioPCMBuffer,
+                 deliver: (UnsafeBufferPointer<Float>) -> Void, dropped: () -> Void) {
+        guard let source = singleChannel(buffer) else { return dropped() }
+        let ratio = outFormat.sampleRate / source.format.sampleRate
+        let capacity = AVAudioFrameCount(Double(source.frameLength) * ratio) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return dropped() }
+
+        var consumed = false
+        let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return source
+        }
+
+        var error: NSError?
+        let status = converter.convert(to: out, error: &error, withInputFrom: inputBlock)
+        guard status != .error, error == nil, let channel = out.floatChannelData else { return dropped() }
+        let n = Int(out.frameLength)
+        guard n > 0 else { return dropped() }
+        deliver(UnsafeBufferPointer(start: channel[0], count: n))
+    }
+
+    /// 单声道原样过，不多拷贝。声道数和排列都看这块 buffer 自己的，不信装 tap 时记下的数
+    private func singleChannel(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let count = Int(buffer.format.channelCount)
+        guard count > 1 else { return buffer }
+        guard let channels = buffer.floatChannelData,
+              let mixed = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength),
+              let out = mixed.floatChannelData else { return nil }
+        mixed.frameLength = buffer.frameLength
+        downmix.mix(channels, count: count, frames: Int(buffer.frameLength), stride: buffer.stride, into: out[0])
+        return mixed
+    }
 }
 
 /// 真的那一个：AVAudioEngine
@@ -61,7 +174,7 @@ final class AVMicCapture: MicCapture {
                                           output: Self.format(input.outputFormat(forBus: 0)))
     }
 
-    /// 关键：converter / outFormat 全部作为闭包捕获的**局部常量**交给音频线程，
+    /// 关键：converter（连同混音状态）作为闭包捕获的**局部常量**交给音频线程，
     /// 实时回调里一个 self 的可变属性都不读——removeTap 不保证 block 已返回，
     /// 读了就会和 close() 并发读写同一引用（TSan 必报，线上表现为偶发崩溃）。
     func open(deliver: @escaping (UnsafeBufferPointer<Float>) -> Void,
@@ -70,27 +183,27 @@ final class AVMicCapture: MicCapture {
         self.engine = engine
         let input = engine.inputNode
         let hardware = Self.format(input.inputFormat(forBus: 0))
-        let output = Self.format(input.outputFormat(forBus: 0))
+        let nodeFormat = input.outputFormat(forBus: 0)
+        let output = Self.format(nodeFormat)
         guard let format = MicTapFormat.systemDefault(hardware: hardware, output: output) else {
             Log.warn("Audio input has no usable format rate=\(Int(hardware.sampleRate)) ch=\(hardware.channels)")
             throw MTError(UserMessage.noMicrophone)
         }
 
-        guard let inFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
-                                           channels: format.channels, interleaved: false),
-              let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000,
-                                            channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
+        // 两边各报了几个声道：tap 用的是 output 的，3 到底从哪来只有对着看才知道
+        let reported = "hwRate=\(Int(hardware.sampleRate)) hwCh=\(hardware.channels) "
+            + "outRate=\(Int(output.sampleRate)) outCh=\(output.channels)"
+        guard let inFormat = MicTapFormat.make(format, output: nodeFormat),
+              let converter = MicConverter(sampleRate: format.sampleRate) else {
             Log.warn("Audio setup failed: could not create the formats / converter "
-                     + "rate=\(Int(format.sampleRate)) ch=\(format.channels)")
+                     + "rate=\(Int(format.sampleRate)) ch=\(format.channels) \(reported)")
             throw MTError(UserMessage.recordingSetupFailed)
         }
 
         // 观察者要抢在启动之前装：蓝牙耳机就是在启动的那几秒里换的格式
         observe(engine)
         input.installTap(onBus: 0, bufferSize: 4096, format: inFormat) { pcm, _ in
-            AVMicCapture.convert(pcm, converter: converter, outFormat: outFormat,
-                                 deliver: deliver, dropped: dropped)
+            converter.convert(pcm, deliver: deliver, dropped: dropped)
         }
         tapInstalled = true
 
@@ -104,6 +217,7 @@ final class AVMicCapture: MicCapture {
             Log.warn("Audio engine start failed: " + String(error.localizedDescription.prefix(160)))
             throw MTError(UserMessage.recordingStartFailed)
         }
+        Log.info("Audio input opened \(reported)")
         return format
     }
 
@@ -132,32 +246,5 @@ final class AVMicCapture: MicCapture {
 
     private static func format(_ f: AVAudioFormat) -> MicFormat {
         MicFormat(sampleRate: f.sampleRate, channels: f.channelCount)
-    }
-
-    /// 音频线程：重采样成 16 kHz 单声道 Float32（识别要的格式）再交出去
-    private static func convert(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter,
-                                outFormat: AVAudioFormat,
-                                deliver: (UnsafeBufferPointer<Float>) -> Void, dropped: () -> Void) {
-        let ratio = outFormat.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-        guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return dropped() }
-
-        var consumed = false
-        let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
-            if consumed {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            consumed = true
-            outStatus.pointee = .haveData
-            return buffer
-        }
-
-        var error: NSError?
-        let status = converter.convert(to: out, error: &error, withInputFrom: inputBlock)
-        guard status != .error, error == nil, let channel = out.floatChannelData else { return dropped() }
-        let n = Int(out.frameLength)
-        guard n > 0 else { return dropped() }
-        deliver(UnsafeBufferPointer(start: channel[0], count: n))
     }
 }
